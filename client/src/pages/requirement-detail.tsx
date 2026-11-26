@@ -42,7 +42,7 @@ import { useI18n } from "@/lib/i18n";
 import { calculateEscrowBreakdown, validateGSTIN } from "@/lib/gstin-tds";
 import { RazorpayCheckoutModal } from "@/components/razorpay-checkout-modal";
 import { ContractFeedback } from "@/components/contract-feedback";
-import { BidHistorySparkline } from "@/components/bid-history-sparkline";
+import { AuctionBidTrendChart } from "@/components/auction-bid-trend-chart";
 import { RequirementSubscribeButton } from "@/components/requirement-subscribe-button";
 import { RequirementActivityLog } from "@/components/requirement-activity-log";
 import { useSavedRequirements } from "@/hooks/use-saved-requirements";
@@ -1136,11 +1136,15 @@ export default function RequirementDetail() {
           );
         })()}
 
-        {/* Auction Bid Price History Sparkline */}
-        <BidHistorySparkline
+        {/* Auction Bid Downward Trend Line Chart */}
+        <AuctionBidTrendChart
           bids={req.bids}
           maxBudget={req.maxBudget}
           requirementStatus={req.status}
+          requirementCreatedAt={req.createdAt}
+          isTwoEnvelope={isTwoEnvelope}
+          isOwner={isOwner}
+          winningBidId={req.winningBidId}
         />
 
         {/* Bids */}
