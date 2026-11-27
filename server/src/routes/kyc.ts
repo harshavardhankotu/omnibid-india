@@ -52,50 +52,25 @@ router.post("/kyc/verify", requireAuth, async (req, res): Promise<void> => {
     return;
   }
 
-  // 2. Mock DigiLocker government check
-  //    Simulate: Aadhaar & PAN data match → verification approved
-  const simulatedMatch = parsed.data.aadhaarNumber.length === 12 && parsed.data.panNumber.length === 10;
-
-  if (!simulatedMatch) {
-    // In production this would be a real government API rejection
-    await db.update(usersTable)
-      .set({ kycStatus: "rejected" })
-      .where(eq(usersTable.id, userId));
-
-    res.status(422).json({
-      success: false,
-      kycStatus: "rejected",
-      error: "Government database check failed: Aadhaar–PAN mismatch.",
-    });
-    return;
-  }
-
-  // 3. Generate a mock Razorpay Linked Account ID
-  //    In production: call razorpay.accounts.create({ name, email, business_type... })
-  const razorpayLinkedAccountId = `acc_${Date.now().toString(36)}_${userId.substring(0, 8)}`;
-  const verifiedAt = new Date();
-
-  // 4. Atomically update user record
+  // 2. Format validation only — never auto-verify government identity or mint fake Razorpay linked accounts
+  //    without an authoritative DigiLocker/NSDL/Razorpay API verification or manual compliance review.
   const [updatedUser] = await db
     .update(usersTable)
     .set({
-      kycStatus: "verified",
-      kycVerifiedAt: verifiedAt,
-      aadhaarVerified: true,     // also sets the legacy compliance gate flag
-      isVerified: true,          // unlock the platform's verified badge
-      razorpayLinkedAccountId,
+      kycStatus: "pending",
     })
     .where(eq(usersTable.id, userId))
     .returning();
 
-  res.json({
+  res.status(202).json({
     success: true,
-    kycStatus: "verified",
-    kycVerifiedAt: updatedUser.kycVerifiedAt?.toISOString(),
+    kycStatus: updatedUser.kycStatus,
+    kycVerifiedAt: updatedUser.kycVerifiedAt?.toISOString() ?? null,
     razorpayLinkedAccountId: updatedUser.razorpayLinkedAccountId,
     isVerified: updatedUser.isVerified,
     aadhaarVerified: updatedUser.aadhaarVerified,
-    message: "KYC verified successfully. Your account is now fully activated.",
+    message:
+      "KYC details passed format validation and have been queued for manual/official verification. Verified badges are granted only after authoritative confirmation.",
   });
 });
 

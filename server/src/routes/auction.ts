@@ -4,7 +4,8 @@ import {
   db, usersTable, requirementsTable, bidsTable,
   auctionConfigsTable, requirementLotsTable, categoriesTable,
 } from "@omnibid/db";
-import { requireAuth } from "../middlewares/auth";
+import { requireAuth, requireAdmin } from "../middlewares/auth";
+import { escapeHtml, isAdminIdentity } from "../lib/security.js";
 import { z } from "zod";
 import { calculateEscrowBreakdown, validateGSTIN } from "../lib/gstin-tds.js";
 import { simulateLiveBidding } from "../services/autonomous-engine.js";
@@ -137,6 +138,9 @@ router.post("/auctions/:requirementId/advance-round", requireAuth, async (req, r
   if (!user || !isEnterpriseBuyer(user.role)) { res.status(403).json({ error: "Enterprise buyers only" }); return; }
 
   const reqId = String(req.params.requirementId);
+  const [ownedReq] = await db.select().from(requirementsTable).where(and(eq(requirementsTable.id, reqId), eq(requirementsTable.buyerId, user.id)));
+  if (!ownedReq) { res.status(403).json({ error: "Only the requirement buyer can advance auction rounds" }); return; }
+
   const [config] = await db.select().from(auctionConfigsTable).where(eq(auctionConfigsTable.requirementId, reqId));
   if (!config || config.auctionType !== "multi_round") { res.status(400).json({ error: "Not a multi-round auction" }); return; }
 
@@ -174,6 +178,9 @@ router.post("/auctions/:requirementId/reveal", requireAuth, async (req, res): Pr
   if (!user || !BUYER_ROLES.includes(user.role)) { res.status(403).json({ error: "Buyers only" }); return; }
 
   const reqId = String(req.params.requirementId);
+  const [ownedReq] = await db.select().from(requirementsTable).where(and(eq(requirementsTable.id, reqId), eq(requirementsTable.buyerId, user.id)));
+  if (!ownedReq) { res.status(403).json({ error: "Only the requirement buyer can reveal sealed bids" }); return; }
+
   const [config] = await db.select().from(auctionConfigsTable).where(eq(auctionConfigsTable.requirementId, reqId));
   if (!config || config.auctionType !== "sealed") { res.status(400).json({ error: "Not a sealed-bid auction" }); return; }
 
@@ -381,7 +388,7 @@ router.get("/auctions/:requirementId/live-stream", async (req, res): Promise<voi
  * Generates an official Government-compliant GST Purchase Order & Section 194C TDS Certificate
  * with printable CSS (@media print), Form 16A and Rule 46 references.
  */
-router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<void> => {
+router.get("/auctions/:requirementId/purchase-order", requireAuth, async (req, res): Promise<void> => {
   const reqId = String(req.params.requirementId);
 
   try {
@@ -416,6 +423,18 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
       winningBid = l1;
     }
 
+    // Enforce participant authorization (buyer, winning contractor, or admin only)
+    const callerId = req.user!.userId;
+    const isAuthorizedParty =
+      callerId === requirement.buyerId ||
+      (winningBid && callerId === winningBid.providerId) ||
+      isAdminIdentity(req.user);
+
+    if (!isAuthorizedParty) {
+      res.status(403).json({ error: "Forbidden — only the buyer, winning provider, or an admin can view this purchase order" });
+      return;
+    }
+
     let contractor: typeof usersTable.$inferSelect | undefined;
     if (winningBid) {
       const [c] = await db.select().from(usersTable).where(eq(usersTable.id, winningBid.providerId));
@@ -425,7 +444,7 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
     const grossAmount = winningBid ? Number(winningBid.bidAmount) : Number(requirement.maxBudget);
     const contractorGstin = contractor?.gstNumber || null;
 
-    // Calculate GST & Sec 194C TDS
+    // Calculate GST & Sec 194C TDS estimate
     const breakdown = calculateEscrowBreakdown({
       grossAmountInr: grossAmount,
       gstinOrPan: contractorGstin,
@@ -439,12 +458,37 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
       year: "numeric",
     });
 
+    const safePoNumber = escapeHtml(poNumber);
+    const safePoDate = escapeHtml(poDate);
+    const safeReqIdShort = escapeHtml(requirement.id.substring(0, 13));
+    const safeBuyerName = escapeHtml(buyer?.name || "Corporate Buyer");
+    const safeBuyerEmail = escapeHtml(buyer?.email || "N/A");
+    const safeBuyerPhone = escapeHtml(buyer?.phone || "N/A");
+    const safeBuyerLocation = escapeHtml(
+      [buyer?.city, buyer?.state].filter(Boolean).join(", ") || `${requirement.city}, ${requirement.state}`
+    );
+    const safeBuyerGst = escapeHtml(buyer?.gstNumber || "Unregistered / Consumer");
+    const safeContractorName = escapeHtml(contractor?.name || "Winning L1 Bidder");
+    const safeContractorEmail = escapeHtml(contractor?.email || "N/A");
+    const safeEntityType = escapeHtml(breakdown.entityType);
+    const safeContractorLocation = escapeHtml(
+      [contractor?.city, contractor?.state].filter(Boolean).join(", ") || breakdown.stateName
+    );
+    const safeContractorGst = escapeHtml(contractorGstin || "Under Verification");
+    const safePan = escapeHtml(breakdown.pan || "N/A");
+    const safeReqTitle = escapeHtml(requirement.title);
+    const safeReqDesc = escapeHtml(requirement.description);
+    const safeSiteLocation = escapeHtml(
+      `${requirement.city}, ${requirement.state}${requirement.pincode ? ` (${requirement.pincode})` : ""}`
+    );
+    const safeSecurityHash = escapeHtml(requirement.id.replace(/-/g, "").substring(0, 24).toUpperCase());
+
     const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GST Purchase Order & TDS Certificate - ${poNumber}</title>
+  <title>GST Purchase Order & TDS Reference - ${safePoNumber}</title>
   <style>
     :root {
       --primary: #0f766e;
@@ -703,54 +747,53 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
 <body>
   <div class="no-print-toolbar">
     <div style="font-size: 14px; color: #475569;">
-      <strong>OmniBid India</strong> • Statutory Reverse Auction Escrow Document
+      <strong>OmniBid India</strong> • Reverse Auction Purchase Order & Payment Summary
     </div>
     <button class="btn-print" onclick="window.print()">
-      🖨️ Print / Save as PDF
+      Print / Save as PDF
     </button>
   </div>
 
   <div class="document-card">
     <div class="gov-header">
       <div class="gov-title">
-        <h1>Tax Invoice & Purchase Order</h1>
-        <h2>Government of India Compliance Verification</h2>
+        <h1>Purchase Order & Tax Estimate</h1>
+        <h2>OmniBid Commercial Workflow Summary</h2>
         <div class="gov-statute-tags">
-          <span class="tag tag-gov">Rule 46 CGST Rules 2017</span>
-          <span class="tag tag-gov">Section 194C Income Tax Act 1961</span>
-          <span class="tag">Form No. 16A TDS Certificate Ref</span>
-          <span class="tag">OmniBid Tripartite Escrow</span>
+          <span class="tag tag-gov">Rule 46 CGST Reference</span>
+          <span class="tag tag-gov">Sec 194C TDS Estimate</span>
+          <span class="tag">Milestone Payment Workflow</span>
         </div>
       </div>
       <div class="po-meta">
-        <div>PO Number: <strong>${poNumber}</strong></div>
-        <div>Date of Issuance: <strong>${poDate}</strong></div>
-        <div style="margin-top: 4px; color: var(--text-muted);">Auction ID: ${requirement.id.substring(0, 13)}...</div>
+        <div>PO Number: <strong>${safePoNumber}</strong></div>
+        <div>Date of Issuance: <strong>${safePoDate}</strong></div>
+        <div style="margin-top: 4px; color: var(--text-muted);">Auction ID: ${safeReqIdShort}...</div>
       </div>
     </div>
 
     <div class="two-col-grid">
       <div class="party-card">
         <div class="party-title">Buyer (Employer / Deductor)</div>
-        <div class="party-name">${buyer?.name || "Corporate Buyer"}</div>
-        <div class="party-detail">Email: ${buyer?.email || "N/A"}</div>
-        <div class="party-detail">Phone: ${buyer?.phone || "N/A"}</div>
-        <div class="party-detail">Location: ${[buyer?.city, buyer?.state].filter(Boolean).join(", ") || requirement.city + ", " + requirement.state}</div>
+        <div class="party-name">${safeBuyerName}</div>
+        <div class="party-detail">Email: ${safeBuyerEmail}</div>
+        <div class="party-detail">Phone: ${safeBuyerPhone}</div>
+        <div class="party-detail">Location: ${safeBuyerLocation}</div>
         <div class="gstin-badge ${buyerGstValid ? "gstin-verified" : ""}">
-          GSTIN: ${buyer?.gstNumber || "Unregistered / Consumer"} ${buyerGstValid ? "✔ Valid Mod-36" : ""}
+          GSTIN: ${safeBuyerGst} ${buyerGstValid ? "✔ Format Valid" : ""}
         </div>
       </div>
 
       <div class="party-card">
         <div class="party-title">Contractor (Vendor / Deductee)</div>
-        <div class="party-name">${contractor?.name || "Winning L1 Bidder"}</div>
-        <div class="party-detail">Email: ${contractor?.email || "N/A"}</div>
-        <div class="party-detail">Legal Entity Type: <strong>${breakdown.entityType}</strong></div>
-        <div class="party-detail">Location: ${[contractor?.city, contractor?.state].filter(Boolean).join(", ") || breakdown.stateName}</div>
+        <div class="party-name">${safeContractorName}</div>
+        <div class="party-detail">Email: ${safeContractorEmail}</div>
+        <div class="party-detail">Legal Entity Type: <strong>${safeEntityType}</strong></div>
+        <div class="party-detail">Location: ${safeContractorLocation}</div>
         <div class="gstin-badge ${breakdown.validGstin ? "gstin-verified" : ""}">
-          GSTIN: ${contractorGstin || "Under Verification"} ${breakdown.validGstin ? "✔ Valid Mod-36 Verified" : ""}
+          GSTIN: ${safeContractorGst} ${breakdown.validGstin ? "✔ Format Valid" : ""}
         </div>
-        ${breakdown.pan ? `<div class="party-detail" style="margin-top: 4px;">Embedded PAN: <strong>${breakdown.pan}</strong></div>` : ""}
+        ${breakdown.pan ? `<div class="party-detail" style="margin-top: 4px;">Embedded PAN: <strong>${safePan}</strong></div>` : ""}
       </div>
     </div>
 
@@ -758,15 +801,15 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
       <div class="scope-header">Scope of Commercial Works Contract / Tender BOQ</div>
       <div class="scope-content">
         <div style="font-weight: 600; font-size: 15px; margin-bottom: 4px; color: var(--secondary);">
-          ${requirement.title}
+          ${safeReqTitle}
         </div>
         <div style="color: var(--text-muted); font-size: 13px; margin-bottom: 6px;">
-          ${requirement.description}
+          ${safeReqDesc}
         </div>
         <div style="display: flex; gap: 20px; font-size: 13px; color: var(--text);">
-          <div>📍 Site: <strong>${requirement.city}, ${requirement.state} ${requirement.pincode ? `(${requirement.pincode})` : ""}</strong></div>
-          <div>⏱️ Turnaround: <strong>${requirement.deadlineHours} Hours</strong></div>
-          <div>🔒 Settlement: <strong>OmniBid Milestone Escrow</strong></div>
+          <div>Site: <strong>${safeSiteLocation}</strong></div>
+          <div>Turnaround: <strong>${Number(requirement.deadlineHours) || 0} Hours</strong></div>
+          <div>Settlement: <strong>Milestone Payment Workflow</strong></div>
         </div>
       </div>
     </div>
@@ -774,8 +817,8 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
     <table class="breakdown-table">
       <thead>
         <tr>
-          <th>Particulars & Statutory Assessment</th>
-          <th style="width: 140px;">Statutory Rate</th>
+          <th>Particulars & Assessment</th>
+          <th style="width: 140px;">Rate</th>
           <th class="amount-col" style="width: 180px;">Amount (INR)</th>
         </tr>
       </thead>
@@ -783,26 +826,26 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
         <tr>
           <td>
             <strong>Gross Contract / L1 Winning Bid Value</strong><br>
-            <span style="font-size: 12px; color: var(--text-muted);">Agreed works contract procurement ceiling value via reverse bidding</span>
+            <span style="font-size: 12px; color: var(--text-muted);">Agreed works contract procurement value via reverse bidding</span>
           </td>
           <td>Agreed L1</td>
           <td class="amount-col">₹${breakdown.grossAmountInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
         </tr>
         <tr>
           <td>
-            <strong>OmniBid B2B Escrow & Platform Fee</strong><br>
-            <span style="font-size: 12px; color: var(--text-muted);">Take-rate for escrow custodian, inspection gate, and dispute mediation</span>
+            <strong>OmniBid Platform Fee</strong><br>
+            <span style="font-size: 12px; color: var(--text-muted);">Marketplace workflow facilitation and dispute support fee</span>
           </td>
           <td>2.00%</td>
           <td class="amount-col">- ₹${breakdown.platformFeeInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
         </tr>
         <tr>
           <td>
-            <strong>Section 194C TDS (Tax Deducted at Source)</strong><br>
+            <strong>Estimated Section 194C TDS</strong><br>
             <span style="font-size: 12px; color: var(--text-muted);">
               ${breakdown.grossAmountInr <= 30000
-                ? "Statutory single contract exemption applied (Gross amount ≤ ₹30,000 threshold)"
-                : `Deducted under Sec 194C of Income Tax Act 1961 for ${breakdown.entityType}`}
+                ? "Single contract threshold note (Gross amount <= ₹30,000)"
+                : `Estimated under Sec 194C for ${safeEntityType} (confirm with CA)`}
             </span>
           </td>
           <td>${(breakdown.tdsRate * 100).toFixed(2)}%</td>
@@ -810,8 +853,8 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
         </tr>
         <tr class="total-row">
           <td>
-            <strong>Net Contractor Disbursement Settlement</strong><br>
-            <span style="font-size: 12px; color: var(--primary);">Net amount scheduled for escrow release upon milestone inspection sign-off</span>
+            <strong>Estimated Net Contractor Settlement</strong><br>
+            <span style="font-size: 12px; color: var(--primary);">Subject to milestone sign-off and tax verification</span>
           </td>
           <td>Net Payout</td>
           <td class="amount-col">₹${breakdown.netSettlementInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
@@ -820,32 +863,32 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
     </table>
 
     <div class="compliance-notice">
-      <strong>Statutory Tax Deduction & Escrow Note:</strong><br>
-      • TDS under Section 194C of the Income Tax Act, 1961 is deducted at source at ${(breakdown.tdsRate * 100).toFixed(0)}% (${breakdown.entityType}) where the contract value exceeds ₹30,000.<br>
-      • Form 16A quarterly TDS Certificate will be issued to PAN <strong>${breakdown.pan || "N/A"}</strong> by the deductor within 15 days of filing Form 26Q.<br>
-      • In accordance with Rule 46 of CGST Rules, 2017, this document constitutes a legally binding purchase order and escrow payment instruction.
+      <strong>Tax & Workflow Notice (NEEDS PROFESSIONAL REVIEW):</strong><br>
+      • TDS estimates under Section 194C are indicative (${(breakdown.tdsRate * 100).toFixed(0)}% for ${safeEntityType}) and should be reviewed with a qualified Chartered Accountant.<br>
+      • Deductor is responsible for statutory Form 16A / Form 26Q filings for PAN <strong>${safePan}</strong> where applicable.<br>
+      • GST tax invoicing remains the responsibility of the registered supplier and buyer under applicable CGST/IGST rules.
     </div>
 
     <div class="signature-grid">
       <div class="sig-box">
-        <div class="sig-line">Digitally Authenticated</div>
-        <div class="sig-title">${buyer?.name || "Buyer Authorized Rep"}</div>
+        <div class="sig-line">Buyer Signatory</div>
+        <div class="sig-title">${safeBuyerName}</div>
         <div class="sig-sub">Employer / Deductor Signatory</div>
       </div>
       <div class="sig-box">
-        <div class="sig-line">Digitally Verified via PAN</div>
-        <div class="sig-title">${contractor?.name || "Contractor Authorized Rep"}</div>
+        <div class="sig-line">Contractor Signatory</div>
+        <div class="sig-title">${safeContractorName}</div>
         <div class="sig-sub">Contractor / Deductee Signatory</div>
       </div>
       <div class="sig-box">
-        <div class="sig-line" style="color: var(--primary); font-weight: 700;">OMNIBID VERIFIED SEAL</div>
-        <div class="sig-title">OmniBid India Trust & Escrow</div>
-        <div class="sig-sub">Automated Escrow Custodian</div>
+        <div class="sig-line" style="color: var(--primary); font-weight: 700;">OMNIBID WORKFLOW RECORD</div>
+        <div class="sig-title">OmniBid India</div>
+        <div class="sig-sub">Marketplace Record Reference</div>
       </div>
     </div>
 
     <div class="watermark">
-      Generated automatically by OmniBid India Core Engine • Security Hash: ${requirement.id.replace(/-/g, "").substring(0, 24).toUpperCase()} • Form No. 16A & Rule 46 CGST
+      Generated by OmniBid India • Reference Hash: ${safeSecurityHash}
     </div>
   </div>
 </body>
@@ -871,39 +914,50 @@ router.get("/auctions/:requirementId/purchase-order", async (req, res): Promise<
       return;
     }
 
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:;"
+    );
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.send(html);
   } catch (error: any) {
     console.error("Error generating purchase order:", error);
-    res.status(500).json({ error: error.message || "Failed to generate purchase order" });
+    res.status(500).json({ error: "Failed to generate purchase order" });
   }
 });
 
 /**
  * POST /auctions/:requirementId/simulate-activity
- * Triggers realistic live bidding war simulation in the War Room with 3 regional contractors,
- * anti-sniping extension, VAPID outbid notifications, and real-time SSE broadcasts.
+ * Admin-only non-production demo bidding simulation.
  */
-router.post("/auctions/:requirementId/simulate-activity", async (req, res): Promise<void> => {
+router.post("/auctions/:requirementId/simulate-activity", requireAuth, requireAdmin, async (req, res): Promise<void> => {
+  if (process.env.NODE_ENV === "production") {
+    res.status(403).json({ success: false, error: "Bidding simulation is disabled in production" });
+    return;
+  }
   try {
     const requirementId = String(req.params.requirementId);
     const result = await simulateLiveBidding(requirementId, req.body);
     res.json({ success: true, ...result });
   } catch (error: any) {
     console.error("Error simulating live auction bidding war:", error);
-    res.status(500).json({ success: false, error: error.message || "Failed to simulate bidding activity" });
+    res.status(500).json({ success: false, error: "Failed to simulate bidding activity" });
   }
 });
 
 // Also bind /auction/:requirementId/simulate-activity for singular route compatibility
-router.post("/auction/:requirementId/simulate-activity", async (req, res): Promise<void> => {
+router.post("/auction/:requirementId/simulate-activity", requireAuth, requireAdmin, async (req, res): Promise<void> => {
+  if (process.env.NODE_ENV === "production") {
+    res.status(403).json({ success: false, error: "Bidding simulation is disabled in production" });
+    return;
+  }
   try {
     const requirementId = String(req.params.requirementId);
     const result = await simulateLiveBidding(requirementId, req.body);
     res.json({ success: true, ...result });
   } catch (error: any) {
     console.error("Error simulating live auction bidding war:", error);
-    res.status(500).json({ success: false, error: error.message || "Failed to simulate bidding activity" });
+    res.status(500).json({ success: false, error: "Failed to simulate bidding activity" });
   }
 });
 

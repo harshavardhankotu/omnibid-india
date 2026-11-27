@@ -907,6 +907,86 @@ const SEED_REVIEWS = [
   },
 ];
 
+const SEED_REFERRALS = [
+  {
+    id: "f0000000-0000-0000-0000-000000000001",
+    referrerId: "00000000-0000-0000-0000-000000000001",
+    refereeEmail: "agency1@omnibid.test",
+    refereeId: "00000000-0000-0000-0000-000000000004",
+    code: "OB000001-HYD-RCC",
+    status: "converted",
+    rewardAmount: "0",
+    createdAt: hoursFromNow(-120),
+    convertedAt: hoursFromNow(-96),
+  },
+  {
+    id: "f0000000-0000-0000-0000-000000000002",
+    referrerId: "00000000-0000-0000-0000-000000000001",
+    refereeEmail: "plumber1@omnibid.test",
+    refereeId: "00000000-0000-0000-0000-000000000003",
+    code: "OB000001-HYD-MEP",
+    status: "converted",
+    rewardAmount: "0",
+    createdAt: hoursFromNow(-84),
+    convertedAt: hoursFromNow(-72),
+  },
+  {
+    id: "f0000000-0000-0000-0000-000000000003",
+    referrerId: "00000000-0000-0000-0000-000000000001",
+    refereeEmail: "deccan.sheds@hyderabadcivil.in",
+    refereeId: null,
+    code: "OB000001-HYD-SHED",
+    status: "clicked",
+    rewardAmount: "0",
+    createdAt: hoursFromNow(-20),
+    convertedAt: null,
+  },
+  {
+    id: "f0000000-0000-0000-0000-000000000004",
+    referrerId: "00000000-0000-0000-0000-000000000002",
+    refereeEmail: "agency1@omnibid.test",
+    refereeId: "00000000-0000-0000-0000-000000000004",
+    code: "OB000002-ENT-CIV",
+    status: "converted",
+    rewardAmount: "0",
+    createdAt: hoursFromNow(-110),
+    convertedAt: hoursFromNow(-90),
+  },
+  {
+    id: "f0000000-0000-0000-0000-000000000005",
+    referrerId: "00000000-0000-0000-0000-000000000099",
+    refereeEmail: "agency1@omnibid.test",
+    refereeId: "00000000-0000-0000-0000-000000000004",
+    code: "OB000099-INFRA-01",
+    status: "converted",
+    rewardAmount: "0",
+    createdAt: hoursFromNow(-140),
+    convertedAt: hoursFromNow(-110),
+  },
+  {
+    id: "f0000000-0000-0000-0000-000000000006",
+    referrerId: "00000000-0000-0000-0000-000000000099",
+    refereeEmail: "plumber1@omnibid.test",
+    refereeId: "00000000-0000-0000-0000-000000000003",
+    code: "OB000099-INFRA-02",
+    status: "converted",
+    rewardAmount: "0",
+    createdAt: hoursFromNow(-96),
+    convertedAt: hoursFromNow(-80),
+  },
+  {
+    id: "f0000000-0000-0000-0000-000000000007",
+    referrerId: "00000000-0000-0000-0000-000000000100",
+    refereeEmail: "agency1@omnibid.test",
+    refereeId: "00000000-0000-0000-0000-000000000004",
+    code: "OB000100-ADM-NET",
+    status: "converted",
+    rewardAmount: "0",
+    createdAt: hoursFromNow(-150),
+    convertedAt: hoursFromNow(-120),
+  },
+];
+
 // Global singleton in-memory store across module reloads
 const globalKey = "__omnibid_mock_store_v1__";
 function getStore(): Map<string, any[]> {
@@ -920,6 +1000,7 @@ function getStore(): Map<string, any[]> {
     store.set("provider_subscriptions", [...SEED_SUBSCRIPTIONS]);
     store.set("payments", [...SEED_PAYMENTS]);
     store.set("reviews", [...SEED_REVIEWS]);
+    store.set("referrals", [...SEED_REFERRALS]);
     g[globalKey] = store;
   }
   return g[globalKey];

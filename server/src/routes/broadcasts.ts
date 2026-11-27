@@ -4,6 +4,7 @@ import {
   broadcastDeal,
 } from "../services/auto-broadcaster.js";
 import { SEEDED_AFFILIATE_OFFERS } from "./affiliate.js";
+import { requireAuth, requireAdmin } from "../middlewares/auth";
 
 const router: IRouter = Router();
 
@@ -11,9 +12,9 @@ const router: IRouter = Router();
  * GET /api/broadcasts/recent
  * Returns the last 20 auto-broadcast events for the Admin Revenue Cockpit.
  */
-router.get("/broadcasts/recent", async (req: Request, res: Response): Promise<void> => {
+router.get("/broadcasts/recent", requireAuth, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   const limitParam = req.query.limit ? parseInt(String(req.query.limit), 10) : 20;
-  const limit = Math.min(Math.max(1, limitParam), 100);
+  const limit = Math.min(Math.max(1, Number.isNaN(limitParam) ? 20 : limitParam), 100);
   const broadcasts = getRecentBroadcasts(limit);
 
   res.json({
@@ -25,9 +26,9 @@ router.get("/broadcasts/recent", async (req: Request, res: Response): Promise<vo
 
 /**
  * POST /api/broadcasts/trigger
- * Triggers a manual deal broadcast test or simulation.
+ * Triggers a manual deal broadcast test or simulation (Admin only).
  */
-router.post("/broadcasts/trigger", async (req: Request, res: Response): Promise<void> => {
+router.post("/broadcasts/trigger", requireAuth, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { requirement, l1Bid, offerId } = req.body;
 
@@ -52,8 +53,8 @@ router.post("/broadcasts/trigger", async (req: Request, res: Response): Promise<
 
     const result = await broadcastDeal(dummyReq, dummyBid, matchedOffer);
     res.json({ success: true, broadcast: result });
-  } catch (error: any) {
-    res.status(500).json({ error: error.message });
+  } catch {
+    res.status(500).json({ error: "Failed to trigger broadcast" });
   }
 });
 

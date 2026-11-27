@@ -33,6 +33,8 @@ import affiliateRouter from "./affiliate.js";
 import smartParserRouter from "./smart-parser.js";
 import pushRouter from "./push.js";
 import broadcastsRouter from "./broadcasts.js";
+import growthRouter from "./growth.js";
+import aiCopilotRouter from "./ai-copilot.js";
 
 const router: IRouter = Router();
 
@@ -45,6 +47,8 @@ router.use(affiliateRouter);
 router.use(smartParserRouter);
 router.use(pushRouter);
 router.use(broadcastsRouter);
+router.use(growthRouter);
+router.use(aiCopilotRouter);
 
 router.use(healthRouter);
 router.use(authRouter);

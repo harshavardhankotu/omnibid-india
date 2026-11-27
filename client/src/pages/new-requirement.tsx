@@ -17,11 +17,35 @@ import { useAuth } from "@/lib/auth";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { getCategoryIcon } from "@/lib/category-icons";
-import { IndianRupee, Loader2, PlusCircle, Clock, RefreshCw, Users, MessageSquare, Zap } from "lucide-react";
+import {
+  IndianRupee,
+  Loader2,
+  PlusCircle,
+  Clock,
+  RefreshCw,
+  Users,
+  MessageSquare,
+  Zap,
+  ShieldCheck,
+  FileSpreadsheet,
+  ClipboardCheck,
+  Plus,
+  Trash2,
+  Lock,
+} from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import type { Category } from "@omnibid/api-client-react";
 import { RequirementQuickTips, type RequirementFormSection } from "@/components/requirement-quick-tips";
 import { MarketPricePredictor } from "@/components/market-price-predictor";
+import {
+  DEFAULT_AUCTION_RULES,
+  computeBoqTotals,
+  type AuctionIntegrityRules,
+  type BoqLineItem,
+  type MilestoneCheckpoint,
+} from "@/lib/auction-integrity";
+import { AiBoqDraftPanel, type StructuredBoqDraft } from "@/components/ai-boq-draft-panel";
+import { AiDocumentAnalyzerCard } from "@/components/ai-document-analyzer-card";
 
 const RECURRING_INTERVALS = [
   { value: "weekly", label: "Every week" },
@@ -86,6 +110,10 @@ export default function NewRequirement() {
   });
 
   const [activeSection, setActiveSection] = useState<RequirementFormSection>("overview");
+  const [auctionRules, setAuctionRules] = useState<AuctionIntegrityRules>({ ...DEFAULT_AUCTION_RULES });
+  const [boqItems, setBoqItems] = useState<BoqLineItem[]>([]);
+  const [milestones, setMilestones] = useState<MilestoneCheckpoint[]>([]);
+  const [extractedDocNotes, setExtractedDocNotes] = useState<string>("");
 
   const selectedCategoryId = form.watch("categoryId");
   const title = form.watch("title");
@@ -103,7 +131,169 @@ export default function NewRequirement() {
   const categoryList = Array.isArray(categories) ? categories : [];
   const selectedCategory = categoryList.find((c: Category) => c.id === selectedCategoryId);
 
+  const boqTargetRatesMap = Object.fromEntries(
+    boqItems.map((item) => [item.id, item.targetUnitRateInr ?? 0])
+  );
+  const boqTargetTotals = computeBoqTotals(
+    boqItems.filter((item) => item.description.trim().length > 0 && item.quantity > 0),
+    boqTargetRatesMap
+  );
+  const milestonePercentSum = milestones.reduce((sum, m) => sum + (Number(m.percentage) || 0), 0);
+
+  const addBoqRow = () => {
+    setBoqItems((prev) => [
+      ...prev,
+      {
+        id: `boq_${Date.now()}_${prev.length + 1}`,
+        description: "",
+        unit: "Nos",
+        quantity: 1,
+        targetUnitRateInr: 0,
+      },
+    ]);
+  };
+
+  const updateBoqRow = (id: string, patch: Partial<BoqLineItem>) => {
+    setBoqItems((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  };
+
+  const removeBoqRow = (id: string) => {
+    setBoqItems((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const loadStandardMilestones = () => {
+    const base = Date.now();
+    setMilestones([
+      {
+        id: `ms_${base}_1`,
+        title: "Mobilization & Material Dispatch",
+        percentage: 30,
+        status: "pending",
+      },
+      {
+        id: `ms_${base}_2`,
+        title: "Mid-Work Execution & Site Inspection",
+        percentage: 40,
+        status: "pending",
+      },
+      {
+        id: `ms_${base}_3`,
+        title: "Final Handover & QA Sign-Off",
+        percentage: 30,
+        status: "pending",
+      },
+    ]);
+  };
+
+  const addMilestoneRow = () => {
+    setMilestones((prev) => [
+      ...prev,
+      {
+        id: `ms_${Date.now()}_${prev.length + 1}`,
+        title: "",
+        percentage: Math.max(1, 100 - prev.reduce((s, m) => s + (Number(m.percentage) || 0), 0)),
+        status: "pending",
+      },
+    ]);
+  };
+
+  const updateMilestoneRow = (id: string, patch: Partial<MilestoneCheckpoint>) => {
+    setMilestones((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  };
+
+  const removeMilestoneRow = (id: string) => {
+    setMilestones((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const handleApplyAiBoqDraft = (draft: StructuredBoqDraft) => {
+    const matchedCat =
+      categoryList.find((c: Category) => c.slug.toLowerCase() === draft.categorySlug.toLowerCase()) ??
+      categoryList.find((c: Category) => c.slug.toLowerCase().includes("civil") || c.slug.toLowerCase().includes("construction")) ??
+      categoryList[0];
+
+    if (matchedCat) {
+      form.setValue("categoryId", matchedCat.id, { shouldValidate: true, shouldDirty: true });
+    }
+    form.setValue("title", draft.title, { shouldValidate: true, shouldDirty: true });
+    form.setValue("description", draft.description, { shouldValidate: true, shouldDirty: true });
+    form.setValue("city", draft.city, { shouldValidate: true, shouldDirty: true });
+    form.setValue("state", draft.state, { shouldValidate: true, shouldDirty: true });
+    form.setValue("maxBudget", draft.maxBudget, { shouldValidate: true, shouldDirty: true });
+    form.setValue("deadlineHours", draft.deadlineHours, { shouldValidate: true, shouldDirty: true });
+
+    const now = Date.now();
+    if (draft.boqItems.length > 0) {
+      setBoqItems(
+        draft.boqItems.map((item, idx) => ({
+          id: `boq_ai_${now}_${idx + 1}`,
+          description: item.description,
+          unit: item.unit,
+          quantity: item.quantity,
+          targetUnitRateInr: item.targetUnitRateInr,
+        }))
+      );
+    }
+    if (draft.milestones.length > 0) {
+      setMilestones(
+        draft.milestones.map((m, idx) => ({
+          id: `ms_ai_${now}_${idx + 1}`,
+          title: m.title,
+          percentage: m.percentage,
+          status: "pending",
+        }))
+      );
+    }
+
+    toast({
+      title: "Structured RFQ & BOQ applied",
+      description: `Populated ${draft.boqItems.length} BOQ items and ${draft.milestones.length} milestones. Review and edit before posting.`,
+    });
+  };
+
   const onSubmit = (data: FormData) => {
+    const validBoq = boqItems.filter(
+      (item) => item.description.trim().length > 0 && Number(item.quantity) > 0
+    );
+    const validMilestones = milestones.filter(
+      (m) => m.title.trim().length > 0 && Number(m.percentage) > 0
+    );
+
+    if (validMilestones.length > 0) {
+      const sum = validMilestones.reduce((acc, m) => acc + Math.round(Number(m.percentage)), 0);
+      if (sum !== 100) {
+        toast({
+          title: "Milestone percentages must total 100%",
+          description: `Currently ${sum}%. Adjust your milestone percentages before posting.`,
+          variant: "destructive",
+        });
+        return;
+      }
+    }
+
+    const mergedCustomData: Record<string, unknown> = {
+      ...(data.customData ?? {}),
+      __auctionRules: {
+        minBidDecrementInr: Math.max(0, Math.round(Number(auctionRules.minBidDecrementInr) || 0)),
+        minBidDecrementPercent: Math.max(0, Math.min(25, Number(auctionRules.minBidDecrementPercent) || 0)),
+        autoExtendWindowSeconds: Math.max(0, Math.round(Number(auctionRules.autoExtendWindowSeconds) || 0)),
+        autoExtendBySeconds: Math.max(0, Math.round(Number(auctionRules.autoExtendBySeconds) || 0)),
+        maxAutoExtensions: Math.round(Number(auctionRules.maxAutoExtensions) ?? 5),
+        sealedLiveIdentities: Boolean(auctionRules.sealedLiveIdentities),
+      },
+    };
+
+    if (validBoq.length > 0) {
+      mergedCustomData.__boqItems = validBoq;
+    }
+    if (validMilestones.length > 0) {
+      mergedCustomData.__milestones = validMilestones.map((m) => ({
+        id: m.id,
+        title: m.title.trim(),
+        percentage: Math.round(Number(m.percentage)),
+        status: "pending",
+      }));
+    }
+
     createMutation.mutate(
       {
         data: {
@@ -114,7 +304,9 @@ export default function NewRequirement() {
           state: data.state,
           maxBudget: data.maxBudget,
           deadlineHours: data.deadlineHours,
-          customData: data.customData,
+          customData: mergedCustomData as unknown as Parameters<
+            typeof createMutation.mutate
+          >[0]["data"]["customData"],
           isRecurring: data.isRecurring,
           recurringInterval: data.recurringInterval || undefined,
           isMegaProject: data.isMegaProject,
@@ -146,7 +338,24 @@ export default function NewRequirement() {
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-7">
+          <div className="lg:col-span-7 space-y-5">
+            <AiBoqDraftPanel
+              defaultCity={city || user?.city || "Hyderabad"}
+              defaultState={state || user?.state || "Telangana"}
+              externalSeedNotes={extractedDocNotes}
+              onApplyDraft={handleApplyAiBoqDraft}
+            />
+
+            <AiDocumentAnalyzerCard
+              onSendNotesToBoq={(notes) => {
+                setExtractedDocNotes(notes);
+                toast({
+                  title: "Extracted notes ready",
+                  description: "Click 'Load Extracted Notes' in the BOQ generator above to draft your structured RFQ.",
+                });
+              }}
+            />
+
             <Form {...form}>
               <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-5">
                 {/* Category */}
@@ -478,6 +687,349 @@ export default function NewRequirement() {
                   </div>
                 )}
               </CardContent>
+            </Card>
+
+            {/* Auction Integrity Rules */}
+            <Card className="border-primary/20">
+              <CardHeader className="pb-3">
+                <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-primary" />
+                  Reverse Auction Integrity Rules
+                </CardTitle>
+                <p className="text-xs text-muted-foreground">
+                  Prevent ₹1 bid spam, stop last-second sniping, and optionally seal bidder identities while bidding is live.
+                </p>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-xs font-medium block mb-1">Min Bid Decrement (₹ Fixed)</label>
+                    <Input
+                      type="number"
+                      min={0}
+                      step={50}
+                      value={auctionRules.minBidDecrementInr}
+                      onChange={(e) =>
+                        setAuctionRules((prev) => ({
+                          ...prev,
+                          minBidDecrementInr: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      placeholder="e.g. 500"
+                      data-testid="input-min-decrement-inr"
+                    />
+                    <p className="text-[11px] text-muted-foreground mt-1">
+                      0 = no fixed ₹ step. Server enforces higher of ₹ or %.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium block mb-1">Min Bid Decrement (% of L1)</label>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={25}
+                      step={0.5}
+                      value={auctionRules.minBidDecrementPercent}
+                      onChange={(e) =>
+                        setAuctionRules((prev) => ({
+                          ...prev,
+                          minBidDecrementPercent: Math.max(0, Math.min(25, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      placeholder="e.g. 1"
+                      data-testid="input-min-decrement-percent"
+                    />
+                    <p className="text-[11px] text-muted-foreground mt-1">
+                      e.g., 1% requires each new L1 to beat current L1 by ≥1%.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-xs font-medium block mb-1">Anti-Snipe Window</label>
+                    <Select
+                      value={String(auctionRules.autoExtendWindowSeconds)}
+                      onValueChange={(v) =>
+                        setAuctionRules((prev) => ({ ...prev, autoExtendWindowSeconds: Number(v) }))
+                      }
+                    >
+                      <SelectTrigger data-testid="select-snipe-window">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="0">Disabled</SelectItem>
+                        <SelectItem value="60">Last 1 min</SelectItem>
+                        <SelectItem value="120">Last 2 mins</SelectItem>
+                        <SelectItem value="180">Last 3 mins</SelectItem>
+                        <SelectItem value="300">Last 5 mins</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium block mb-1">Extend Deadline By</label>
+                    <Select
+                      value={String(auctionRules.autoExtendBySeconds)}
+                      onValueChange={(v) =>
+                        setAuctionRules((prev) => ({ ...prev, autoExtendBySeconds: Number(v) }))
+                      }
+                      disabled={auctionRules.autoExtendWindowSeconds === 0}
+                    >
+                      <SelectTrigger data-testid="select-snipe-extend">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="120">+2 mins</SelectItem>
+                        <SelectItem value="180">+3 mins</SelectItem>
+                        <SelectItem value="300">+5 mins</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium block mb-1">Max Extensions</label>
+                    <Select
+                      value={String(auctionRules.maxAutoExtensions)}
+                      onValueChange={(v) =>
+                        setAuctionRules((prev) => ({ ...prev, maxAutoExtensions: Number(v) }))
+                      }
+                      disabled={auctionRules.autoExtendWindowSeconds === 0}
+                    >
+                      <SelectTrigger data-testid="select-snipe-max">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="3">Up to 3</SelectItem>
+                        <SelectItem value="5">Up to 5</SelectItem>
+                        <SelectItem value="10">Up to 10</SelectItem>
+                        <SelectItem value="-1">Unlimited</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between p-3 rounded-lg border border-border bg-muted/30">
+                  <div>
+                    <div className="text-xs font-semibold flex items-center gap-1.5">
+                      <Lock className="h-3.5 w-3.5 text-primary" />
+                      Sealed Live Bidder Identities (Anti-Collusion)
+                    </div>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      Mask vendor names as &ldquo;Bidder A / B / C&rdquo; while the auction is open to prevent cartel signaling. Identities reveal when bidding ends or closes.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={auctionRules.sealedLiveIdentities}
+                    onCheckedChange={(checked) =>
+                      setAuctionRules((prev) => ({ ...prev, sealedLiveIdentities: checked }))
+                    }
+                    data-testid="switch-sealed-identities"
+                  />
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Structured BOQ Builder (Optional) */}
+            <Card>
+              <CardHeader className="pb-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                      <FileSpreadsheet className="h-4 w-4 text-primary" />
+                      Structured BOQ / Line Items (Optional)
+                    </CardTitle>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      Providers will quote unit rates per line item and unlock a side-by-side Comparative Statement (CS).
+                    </p>
+                  </div>
+                  <Button type="button" variant="outline" size="sm" onClick={addBoqRow} data-testid="button-add-boq-row">
+                    <Plus className="h-3.5 w-3.5 mr-1" />
+                    Add Line Item
+                  </Button>
+                </div>
+              </CardHeader>
+              {boqItems.length > 0 && (
+                <CardContent className="space-y-3 pt-0">
+                  {boqItems.map((item, idx) => (
+                    <div key={item.id} className="grid grid-cols-12 gap-2 items-end p-2.5 rounded-lg border border-border bg-muted/20">
+                      <div className="col-span-12 sm:col-span-5">
+                        <label className="text-[11px] text-muted-foreground block mb-1">Item #{idx + 1} Description</label>
+                        <Input
+                          value={item.description}
+                          onChange={(e) => updateBoqRow(item.id, { description: e.target.value })}
+                          placeholder="e.g. TMT Steel Fe550D 12mm"
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div className="col-span-4 sm:col-span-2">
+                        <label className="text-[11px] text-muted-foreground block mb-1">Unit</label>
+                        <Input
+                          value={item.unit}
+                          onChange={(e) => updateBoqRow(item.id, { unit: e.target.value })}
+                          placeholder="MT / Sqft"
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div className="col-span-4 sm:col-span-2">
+                        <label className="text-[11px] text-muted-foreground block mb-1">Qty</label>
+                        <Input
+                          type="number"
+                          min={0.01}
+                          step="any"
+                          value={item.quantity}
+                          onChange={(e) =>
+                            updateBoqRow(item.id, { quantity: Math.max(0, Number(e.target.value) || 0) })
+                          }
+                          className="h-8 text-xs tabular-nums"
+                        />
+                      </div>
+                      <div className="col-span-3 sm:col-span-2">
+                        <label className="text-[11px] text-muted-foreground block mb-1">Est. Rate (₹)</label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={item.targetUnitRateInr ?? 0}
+                          onChange={(e) =>
+                            updateBoqRow(item.id, {
+                              targetUnitRateInr: Math.max(0, Number(e.target.value) || 0),
+                            })
+                          }
+                          className="h-8 text-xs tabular-nums"
+                        />
+                      </div>
+                      <div className="col-span-1 flex justify-end">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                          onClick={() => removeBoqRow(item.id)}
+                          aria-label="Remove BOQ item"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                  {boqTargetTotals.grandTotalInr > 0 && (
+                    <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-primary/5 border border-primary/20 text-xs">
+                      <span>
+                        Estimated BOQ Total:{" "}
+                        <strong className="tabular-nums text-primary">
+                          ₹{boqTargetTotals.grandTotalInr.toLocaleString("en-IN")}
+                        </strong>
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={() =>
+                          form.setValue("maxBudget", Math.max(100, Math.round(boqTargetTotals.grandTotalInr)), {
+                            shouldValidate: true,
+                          })
+                        }
+                      >
+                        Apply Total to Max Budget
+                      </Button>
+                    </div>
+                  )}
+                </CardContent>
+              )}
+            </Card>
+
+            {/* Milestone Proof & Sign-Off Plan (Optional) */}
+            <Card>
+              <CardHeader className="pb-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                      <ClipboardCheck className="h-4 w-4 text-primary" />
+                      Milestone Proof &amp; Sign-Off Plan (Optional)
+                    </CardTitle>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      Define stage checkpoints where the awarded provider submits proof for your sign-off.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {milestones.length === 0 && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={loadStandardMilestones}
+                        data-testid="button-load-standard-milestones"
+                      >
+                        Load 30 / 40 / 30 Plan
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={addMilestoneRow}
+                      data-testid="button-add-milestone"
+                    >
+                      <Plus className="h-3.5 w-3.5 mr-1" />
+                      Add Stage
+                    </Button>
+                  </div>
+                </div>
+              </CardHeader>
+              {milestones.length > 0 && (
+                <CardContent className="space-y-2.5 pt-0">
+                  {milestones.map((ms, idx) => (
+                    <div key={ms.id} className="grid grid-cols-12 gap-2 items-center">
+                      <div className="col-span-8">
+                        <Input
+                          value={ms.title}
+                          onChange={(e) => updateMilestoneRow(ms.id, { title: e.target.value })}
+                          placeholder={`Milestone ${idx + 1} deliverable`}
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div className="col-span-3">
+                        <div className="relative">
+                          <Input
+                            type="number"
+                            min={1}
+                            max={100}
+                            value={ms.percentage}
+                            onChange={(e) =>
+                              updateMilestoneRow(ms.id, {
+                                percentage: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                              })
+                            }
+                            className="h-8 text-xs pr-6 tabular-nums"
+                          />
+                          <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
+                        </div>
+                      </div>
+                      <div className="col-span-1 flex justify-end">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                          onClick={() => removeMilestoneRow(ms.id)}
+                          aria-label="Remove milestone"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <span className="text-muted-foreground">Total stage weight must equal 100%.</span>
+                    <Badge
+                      variant={milestonePercentSum === 100 ? "default" : "destructive"}
+                      className="text-[11px] tabular-nums"
+                    >
+                      Total: {milestonePercentSum}%
+                    </Badge>
+                  </div>
+                </CardContent>
+              )}
             </Card>
 
                 <Button type="submit" size="lg" className="w-full font-semibold" disabled={createMutation.isPending} data-testid="button-submit">

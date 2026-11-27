@@ -4,7 +4,7 @@ import {
   db, usersTable, requirementsTable, bidsTable, paymentsTable,
   disputesTable, reviewsTable, categoriesTable, analyticsEventsTable,
 } from "@omnibid/db";
-import { optionalAuth, requireAuth } from "../middlewares/auth";
+import { optionalAuth, requireAuth, requireAdmin } from "../middlewares/auth";
 import { z } from "zod";
 
 const router: IRouter = Router();
@@ -184,7 +184,7 @@ router.get("/analytics/dashboard", requireAuth, async (req, res): Promise<void> 
 });
 
 // Admin analytics — global platform stats
-router.get("/analytics/admin", requireAuth, async (req, res): Promise<void> => {
+router.get("/analytics/admin", requireAuth, requireAdmin, async (_req, res): Promise<void> => {
   const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
   const [userStats] = await db.select({
@@ -262,7 +262,7 @@ router.get("/analytics/admin", requireAuth, async (req, res): Promise<void> => {
 });
 
 // Funnel data
-router.get("/analytics/funnel", requireAuth, async (req, res): Promise<void> => {
+router.get("/analytics/funnel", requireAuth, requireAdmin, async (_req, res): Promise<void> => {
   const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
   const [total] = await db.select({ count: count() }).from(usersTable).where(gte(usersTable.createdAt, thirtyDaysAgo));
   const [withReq] = await db.select({ count: sql<number>`count(distinct buyer_id)` }).from(requirementsTable).where(gte(requirementsTable.createdAt, thirtyDaysAgo));
@@ -282,7 +282,7 @@ router.get("/analytics/funnel", requireAuth, async (req, res): Promise<void> => 
 });
 
 // GET /analytics/hub-density
-router.get("/analytics/hub-density", requireAuth, async (req, res): Promise<void> => {
+router.get("/analytics/hub-density", requireAuth, async (_req, res): Promise<void> => {
   try {
     const data = await db.select({
       city: requirementsTable.city,
@@ -301,13 +301,13 @@ router.get("/analytics/hub-density", requireAuth, async (req, res): Promise<void
       bidCount: Number(d.bidCount),
       avgBidAmount: Number(d.avgBidAmount ?? 0),
     })));
-  } catch (err) {
-    res.status(500).json({ error: String(err) });
+  } catch {
+    res.status(500).json({ error: "Failed to load hub density analytics" });
   }
 });
 
 // GET /analytics/time-to-bid
-router.get("/analytics/time-to-bid", requireAuth, async (req, res): Promise<void> => {
+router.get("/analytics/time-to-bid", requireAuth, async (_req, res): Promise<void> => {
   try {
     const timeToFirstBid = await db.select({
       requirementId: requirementsTable.id,
@@ -326,12 +326,12 @@ router.get("/analytics/time-to-bid", requireAuth, async (req, res): Promise<void
       city: t.city,
       timeMinutes: Math.round(Number(t.timeMinutes ?? 0)),
     })));
-  } catch (err) {
-    res.status(500).json({ error: String(err) });
+  } catch {
+    res.status(500).json({ error: "Failed to load time-to-bid analytics" });
   }
 });
 
-router.get("/analytics/admin-dashboard", requireAuth, async (req, res): Promise<void> => {
+router.get("/analytics/admin-dashboard", requireAuth, requireAdmin, async (req, res): Promise<void> => {
   try {
     const financials = await db.execute(sql`SELECT * FROM vw_platform_financials`);
     const sectorAnalytics = await db.execute(sql`SELECT * FROM vw_sector_analytics`);
@@ -344,7 +344,7 @@ router.get("/analytics/admin-dashboard", requireAuth, async (req, res): Promise<
     });
   } catch (err) {
     req.log?.error(err, "Admin analytics views dashboard query failed");
-    res.status(500).json({ error: String(err) });
+    res.status(500).json({ error: "Failed to load admin analytics dashboard" });
   }
 });
 

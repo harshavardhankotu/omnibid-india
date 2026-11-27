@@ -6,6 +6,8 @@ import {
   type PushSubscriptionData,
 } from "../services/push-notification.service.js";
 import { getVapidPublicKey } from "../services/auto-bootstrap.js";
+import { requireAuth } from "../middlewares/auth";
+import { isAdminIdentity, isSafeHttpUrl } from "../lib/security.js";
 
 const router: IRouter = Router();
 
@@ -22,23 +24,23 @@ router.get("/push/vapid-public-key", async (_req: Request, res: Response): Promi
 
 /**
  * POST /api/push/subscribe
- * Registers or updates a client VAPID Web Push subscription.
- * Request body: { userId: string, subscription: { endpoint: string, keys: { p256dh: string, auth: string } } }
+ * Registers or updates a client VAPID Web Push subscription for the authenticated user.
  */
-router.post("/push/subscribe", async (req: Request, res: Response): Promise<void> => {
+router.post("/push/subscribe", requireAuth, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { userId, subscription } = req.body;
+    const userId = req.user!.userId;
+    const { subscription } = req.body;
 
-    if (!userId || !subscription?.endpoint) {
+    if (!subscription?.endpoint || !isSafeHttpUrl(subscription.endpoint)) {
       res.status(400).json({
-        error: "Missing required fields: userId and subscription with endpoint are required",
+        error: "A valid https subscription endpoint is required",
       });
       return;
     }
 
     const userAgent = req.headers["user-agent"] || "unknown";
     const saved = savePushSubscription(
-      String(userId),
+      userId,
       subscription as PushSubscriptionData,
       userAgent
     );
@@ -52,41 +54,45 @@ router.post("/push/subscribe", async (req: Request, res: Response): Promise<void
     });
   } catch (error: any) {
     console.error("Error saving push subscription:", error);
-    res.status(500).json({ error: error.message || "Failed to register push subscription" });
+    res.status(500).json({ error: "Failed to register push subscription" });
   }
 });
 
 /**
  * GET /api/push/subscriptions/:userId
- * Returns registered push subscriptions for a user.
+ * Returns registered push subscriptions for the authenticated user (or admin).
  */
-router.get("/push/subscriptions/:userId", async (req: Request, res: Response): Promise<void> => {
+router.get("/push/subscriptions/:userId", requireAuth, async (req: Request, res: Response): Promise<void> => {
   const userId = Array.isArray(req.params.userId) ? req.params.userId[0] : req.params.userId;
+  if (req.user!.userId !== userId && !isAdminIdentity(req.user)) {
+    res.status(403).json({ error: "Forbidden" });
+    return;
+  }
   const subscriptions = getUserSubscriptions(userId);
   res.json({ userId, count: subscriptions.length, subscriptions });
 });
 
 /**
  * POST /api/push/test
- * Sends a test push alert to a user.
+ * Sends a test push alert strictly to the authenticated caller.
  */
-router.post("/push/test", async (req: Request, res: Response): Promise<void> => {
+router.post("/push/test", requireAuth, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { userId, title, body } = req.body;
-    if (!userId) {
-      res.status(400).json({ error: "userId is required" });
-      return;
-    }
+    const userId = req.user!.userId;
+    const { title, body } = req.body;
 
-    const result = await sendWebPush(String(userId), {
-      title: title || "OmniBid India Push Test",
-      body: body || "Real-time reverse auction alerts are configured and active.",
+    const result = await sendWebPush(userId, {
+      title: typeof title === "string" && title.trim() ? title.trim().slice(0, 100) : "OmniBid India Push Test",
+      body:
+        typeof body === "string" && body.trim()
+          ? body.trim().slice(0, 240)
+          : "Real-time reverse auction alerts are configured and active.",
       url: "/",
     });
 
     res.json(result);
-  } catch (error: any) {
-    res.status(500).json({ error: error.message });
+  } catch {
+    res.status(500).json({ error: "Failed to send push test notification" });
   }
 });
 

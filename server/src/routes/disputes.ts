@@ -248,16 +248,12 @@ router.post("/requirements/:requirementId/dispute", requireAuth, async (req, res
       return [disp];
     });
 
-    // 4. Alert admins (trustScore >= 100 or email ending in @omnibid.admin)
-    const admins = await db
-      .select()
-      .from(usersTable)
-      .where(
-        or(
-          gte(usersTable.trustScore, 100),
-          like(usersTable.email, "%@omnibid.admin")
-        )
-      );
+    // 4. Alert explicitly authorized platform admins only
+    const { isAdminIdentity } = await import("../lib/security.js");
+    const candidateAdmins = await db
+      .select({ id: usersTable.id, email: usersTable.email, role: usersTable.role })
+      .from(usersTable);
+    const admins = candidateAdmins.filter((u) => isAdminIdentity(u));
 
     for (const admin of admins) {
       await notifyUser(

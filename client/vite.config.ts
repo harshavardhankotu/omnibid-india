@@ -31,7 +31,7 @@ export default defineConfig({
         name: "OmniBid India: B2B Reverse Auction Marketplace",
         short_name: "OmniBid",
         description:
-          "Bharat's Reverse-Auction Procurement Platform with Escrow Protection and Sealed Bidding",
+          "Structured BOQ reverse-auction procurement and milestone payment workflow for B2B buyers and civil contractors",
         start_url: "/",
         scope: "/",
         display: "standalone",

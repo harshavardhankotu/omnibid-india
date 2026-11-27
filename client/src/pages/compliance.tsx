@@ -10,6 +10,8 @@ import { Input } from "@/components/ui/input";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { IndiaTaxRulesWizard } from "@/components/india-tax-rules-wizard";
 import { useToast } from "@/hooks/use-toast";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -22,6 +24,7 @@ import {
   CheckCircle2,
   Clock,
   AlertTriangle,
+  Scale,
 } from "lucide-react";
 
 const schema = z.object({
@@ -134,34 +137,50 @@ export default function Compliance() {
     },
   });
 
-  if (!user) {
-    return (
-      <Layout>
-        <div className="flex flex-col items-center justify-center py-24 text-muted-foreground">
-          <ShieldAlert className="h-10 w-10 mb-3" />
-          <p>Please login to view your compliance vault.</p>
-        </div>
-      </Layout>
-    );
-  }
-
-  const roleInfo = ROLE_LABELS[user.role] ?? ROLE_LABELS["buyer"];
+  const roleInfo = user ? (ROLE_LABELS[user.role] ?? ROLE_LABELS["buyer"]) : ROLE_LABELS["buyer"];
   const gstFilled = !!(vault?.gstNumber);
   const panFilled = !!(vault?.panNumber);
   const complianceComplete = isEnterpriseRole ? gstFilled : (isProviderRole ? panFilled : true);
 
   return (
     <Layout>
-      <div className="max-w-2xl mx-auto space-y-5">
+      <div className="max-w-4xl mx-auto space-y-5">
         <div>
           <h1 className="text-2xl font-bold flex items-center gap-2">
             <ShieldCheck className="h-6 w-6 text-primary" />
-            Compliance Vault
+            India Compliance &amp; State/Central Tax Rules
           </h1>
           <p className="text-muted-foreground text-sm mt-1">
-            Securely store your KYC, GST, and compliance documents. Required for posting or bidding.
+            Configure State/UT (SGST, UTGST, BOCW) and Central (CGST, IGST, TDS 194C/194J, optional ECO) rules step by step, or manage your KYC &amp; GST vault.
           </p>
         </div>
+
+        <Tabs defaultValue="tax_rules" className="space-y-4">
+          <TabsList className="grid w-full max-w-md grid-cols-2">
+            <TabsTrigger value="tax_rules" className="text-xs sm:text-sm" data-testid="tab-tax-rules">
+              <Scale className="h-3.5 w-3.5 mr-1.5" />
+              State &amp; Central Rules
+            </TabsTrigger>
+            <TabsTrigger value="vault" className="text-xs sm:text-sm" data-testid="tab-compliance-vault">
+              <ShieldCheck className="h-3.5 w-3.5 mr-1.5" />
+              KYC &amp; GST Vault
+            </TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="tax_rules" className="mt-0">
+            <IndiaTaxRulesWizard />
+          </TabsContent>
+
+          <TabsContent value="vault" className="mt-0 space-y-5 max-w-2xl">
+            {!user ? (
+              <Card>
+                <CardContent className="flex flex-col items-center justify-center py-16 text-muted-foreground">
+                  <ShieldAlert className="h-10 w-10 mb-3" />
+                  <p className="text-sm">Please sign in to view and manage your Compliance Vault documents.</p>
+                </CardContent>
+              </Card>
+            ) : (
+              <>
 
         {/* Account Type Card */}
         <Card>
@@ -352,6 +371,10 @@ export default function Compliance() {
             )}
           </CardContent>
         </Card>
+              </>
+            )}
+          </TabsContent>
+        </Tabs>
       </div>
     </Layout>
   );

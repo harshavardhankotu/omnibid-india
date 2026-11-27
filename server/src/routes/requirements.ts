@@ -3,6 +3,7 @@ import { eq, and, desc, count, min, sql, ilike, or } from "drizzle-orm";
 import { db, requirementsTable, categoriesTable, usersTable, bidsTable, reviewsTable, providerSubscriptionsTable, paymentsTable } from "@omnibid/db";
 import { CreateRequirementBody, ListRequirementsQueryParams, AcceptBidBody } from "@omnibid/api-zod";
 import { requireAuth, optionalAuth } from "../middlewares/auth";
+import { isAdminIdentity } from "../lib/security.js";
 import { notifyUser } from "../lib/notifications";
 import {
   subscribeToRequirement,
@@ -19,7 +20,24 @@ import {
   getRequirementActivityLog,
   recordRequirementActivity,
 } from "../services/activity-log.service.js";
+import {
+  extractAuctionRules,
+  extractBoqQuotesMap,
+  extractMilestones,
+  formatSealedBidderAlias,
+  isSafeHttpUrl,
+  sanitizeRequirementCustomData,
+} from "../lib/auction-integrity.js";
 import { avg } from "drizzle-orm";
+import { ThinkingLevel, Type } from "@google/genai";
+import {
+  classifyGeminiError,
+  createGeminiClient,
+  GEMINI_COPILOT_MODEL,
+  GeminiServiceError,
+  parseGeminiJson,
+  withGeminiRetry,
+} from "../lib/gemini.js";
 
 const router: IRouter = Router();
 
@@ -128,12 +146,14 @@ router.post("/requirements", requireAuth, async (req, res): Promise<void> => {
   const isEnterprise = buyer?.role === "enterprise_buyer";
   const bidType: "standard" | "two_envelope" = (isEnterprise && maxBudget >= 100000) ? "two_envelope" : "standard";
 
+  const sanitizedCustomData = sanitizeRequirementCustomData(customData);
+
   const [requirement] = await db.insert(requirementsTable).values({
     buyerId: req.user!.userId,
     categoryId,
     title,
     description,
-    customData: customData ?? null,
+    customData: sanitizedCustomData,
     city,
     state,
     pincode: pincode ?? null,
@@ -386,6 +406,24 @@ router.get("/requirements/:id", optionalAuth, async (req, res): Promise<void> =>
     .where(eq(bidsTable.requirementId, id))
     .orderBy(desc(bidsTable.isHighlighted), bidsTable.bidAmount);
 
+  const auctionRules = extractAuctionRules(requirement.customData);
+  const boqQuotesMap = extractBoqQuotesMap(requirement.customData);
+  const isAuctionStillLive =
+    requirement.status === "open" &&
+    new Date(requirement.auctionEndsAt).getTime() > Date.now();
+  const isAdminUser = isAdminIdentity(req.user);
+
+  // Deterministic bidder alias ordering by earliest bid timestamp when sealed live identities is active
+  const aliasByProviderId = new Map<string, string>();
+  const chronologicalBids = [...bids].sort(
+    (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+  );
+  for (const cb of chronologicalBids) {
+    if (!aliasByProviderId.has(cb.providerId)) {
+      aliasByProviderId.set(cb.providerId, formatSealedBidderAlias(aliasByProviderId.size));
+    }
+  }
+
   const bidsWithProvider = await Promise.all(bids.map(async (b) => {
     const [provider] = await db.select().from(usersTable).where(eq(usersTable.id, b.providerId));
     const [reviewStats] = await db.select({ avg: avg(reviewsTable.rating), count: count() }).from(reviewsTable).where(eq(reviewsTable.revieweeId, b.providerId));
@@ -393,33 +431,39 @@ router.get("/requirements/:id", optionalAuth, async (req, res): Promise<void> =>
     const isTwoEnvelope = requirement.bidType === "two_envelope";
     const isMyBid = req.user?.userId === b.providerId;
     const isApproved = b.status === "envelope_a_approved" || b.status === "accepted";
-    const isAdminUser = req.user?.role === "admin" || req.user?.email?.endsWith("@omnibid.admin");
-    const bidAmount = (isTwoEnvelope && !isMyBid && !isApproved && !isAdminUser) ? 0 : Number(b.bidAmount);
+    const hideFinancial = isTwoEnvelope && !isMyBid && !isApproved && !isAdminUser;
+    const bidAmount = hideFinancial ? 0 : Number(b.bidAmount);
+    const shouldMaskIdentity =
+      auctionRules.sealedLiveIdentities && isAuctionStillLive && !isMyBid && !isAdminUser;
 
     return {
       id: b.id,
       requirementId: b.requirementId,
-      providerId: b.providerId,
+      providerId: shouldMaskIdentity ? "" : b.providerId,
       bidAmount,
-      message: (isTwoEnvelope && !isMyBid && !isApproved && !isAdminUser) ? "Financial bid hidden until Envelope A approval" : b.message,
-      proofOfWork: b.proofOfWork,
-      portfolioUrl: b.portfolioUrl,
+      message: hideFinancial ? "Financial bid hidden until Envelope A approval" : b.message,
+      proofOfWork: shouldMaskIdentity ? null : b.proofOfWork,
+      portfolioUrl: shouldMaskIdentity ? null : b.portfolioUrl,
       estimatedCompletion: b.estimatedCompletion,
       executorType: b.executorType,
-      subcontractorName: b.subcontractorName,
+      subcontractorName: shouldMaskIdentity ? null : b.subcontractorName,
       envelopeAUrl: b.envelopeAUrl,
       crewSizeOffered: b.crewSizeOffered,
       isBackhaul: b.isBackhaul,
       bidSource: b.bidSource,
       status: b.status,
       isHighlighted: b.isHighlighted,
-      providerName: provider?.name ?? "Unknown",
-      providerCity: provider?.city ?? null,
+      providerName: shouldMaskIdentity
+        ? (aliasByProviderId.get(b.providerId) ?? "Sealed Bidder")
+        : (provider?.name ?? "Unknown"),
+      providerCity: shouldMaskIdentity ? null : (provider?.city ?? null),
       providerTrustScore: provider?.trustScore ?? 0,
       providerIsVerified: provider?.isVerified ?? false,
       providerAvgRating: reviewStats?.avg ? Number(reviewStats.avg) : null,
       providerReviewCount: Number(reviewStats?.count ?? 0),
       providerSubscriptionPlan: sub?.plan ?? null,
+      isIdentityMasked: shouldMaskIdentity,
+      boqQuotes: hideFinancial ? [] : (boqQuotesMap[b.id] ?? []),
       createdAt: b.createdAt.toISOString(),
     };
   }));
@@ -508,28 +552,28 @@ router.post("/requirements/:id/accept-bid", requireAuth, async (req, res): Promi
     .returning();
 
   if (!existingPayment) {
-    const totalAmount = Number(bid.bidAmount);
-    const platformFeePercent = 2.0;
-    const platformFeeAmount = Math.round(totalAmount * platformFeePercent / 100);
-    const tdsAmount = totalAmount > 30000 ? Math.round(totalAmount * 0.02) : 0;
-    const netToProvider = totalAmount - platformFeeAmount - tdsAmount;
-    const mockTxnId = `UPI${Date.now().toString(36).toUpperCase()}`;
+    // Integer-paise calculation (2% platform fee, 2% estimated TDS above ₹30,000 — NEEDS PROFESSIONAL REVIEW)
+    const totalPaise = Math.round(Number(bid.bidAmount) * 100);
+    const platformFeePaise = Number((BigInt(totalPaise) * 200n + 5000n) / 10000n);
+    const tdsPaise = totalPaise > 3_000_000 ? Number((BigInt(totalPaise) * 200n + 5000n) / 10000n) : 0;
+    const netToProviderPaise = Math.max(0, totalPaise - platformFeePaise - tdsPaise);
 
     await db.insert(paymentsTable).values({
       requirementId: id,
       bidId: parsed.data.bidId,
       buyerId: req.user!.userId,
       providerId: bid.providerId,
-      totalAmount: String(totalAmount),
-      platformFeePercent: String(platformFeePercent),
-      platformFeeAmount: String(platformFeeAmount),
-      tdsAmount: String(tdsAmount),
-      netToProvider: String(netToProvider),
+      totalAmount: (totalPaise / 100).toFixed(2),
+      platformFeePercent: "2.00",
+      platformFeeAmount: (platformFeePaise / 100).toFixed(2),
+      tdsAmount: (tdsPaise / 100).toFixed(2),
+      netToProvider: (netToProviderPaise / 100).toFixed(2),
       mobilizationAdvancePct: 0,
       advanceReleased: false,
-      escrowStatus: "held",
-      upiTransactionId: mockTxnId,
-      totalMilestones: 1,
+      // Never mark a transaction paid/held without authenticated payment-provider confirmation
+      escrowStatus: "pending",
+      upiTransactionId: null,
+      totalMilestones: Math.max(1, extractMilestones(requirement.customData).length),
     });
   }
 
@@ -576,111 +620,81 @@ router.get("/requirements/:id/smart-match", requireAuth, async (req, res): Promi
     return;
   }
 
-  // AI Matching Engine
-  let recommendedBidId = bids[0].id;
-  let justification = "This bid is recommended based on pricing efficiency and completion timeline.";
+  // AI Matching Engine via @google/genai (gemini-4-hydrogen)
+  try {
+    const ai = createGeminiClient();
+    const evaluationPayload = {
+      requirement: {
+        title: requirement.title,
+        description: requirement.description,
+        maxBudgetInr: Number(requirement.maxBudget),
+        customData: requirement.customData ?? {},
+      },
+      activeBids: bids.map((b, index) => ({
+        index: index + 1,
+        bidId: b.id,
+        bidderAlias: `Bidder #${index + 1}`,
+        amountInr: Number(b.bidAmount),
+        estimatedCompletion: b.estimatedCompletion,
+        message: b.message,
+      })),
+    };
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (apiKey) {
-    try {
-      const prompt = `You are the OmniBid Smart Match AI assistant.
-Evaluate the following B2B requirement and its list of active bids.
-Select the bid that offers the absolute best value considering:
-1. Bid Amount vs Requirement Max Budget (Lower bid is generally better value, but must be realistic)
-2. Estimated completion timeline
-3. Alignment with the requirement's customData constraints (check if technology, skills, or scope match).
+    const response = await withGeminiRetry(() =>
+      ai.models.generateContent({
+        model: GEMINI_COPILOT_MODEL,
+        contents: `Evaluate this B2B requirement and its active bids, then recommend the single best value-for-money bid.\n\n${JSON.stringify(evaluationPayload, null, 2)}`,
+        config: {
+          systemInstruction:
+            "You are the OmniBid Smart Match AI assistant for Indian B2B reverse auctions. Pick exactly one bidId from activeBids considering realistic pricing vs maxBudgetInr, completion timeline, and technical alignment with customData. Never invent a bidId.",
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              recommendedBidId: {
+                type: Type.STRING,
+                description: "The exact bidId from activeBids representing the best match.",
+              },
+              justification: {
+                type: Type.STRING,
+                description:
+                  "A short, professional 2-sentence justification explaining why this bid is the best match.",
+              },
+            },
+            required: ["recommendedBidId", "justification"],
+          },
+        },
+      })
+    );
 
-Requirement Title: ${requirement.title}
-Description: ${requirement.description}
-Max Budget: ₹${requirement.maxBudget}
-Sector Custom Data Constraints: ${JSON.stringify(requirement.customData || {})}
+    const parsedRes = parseGeminiJson<{
+      recommendedBidId?: string;
+      justification?: string;
+    }>(response, "Smart Match");
 
-Active Bids:
-${bids.map((b, index) => `${index + 1}. Bid ID: ${b.id}
-   Bidder ID: ${b.providerId}
-   Amount: ₹${b.bidAmount}
-   Completion: ${b.estimatedCompletion}
-   Message: ${b.message}`).join("\n\n")}
-
-Output format MUST be strictly a JSON object with EXACTLY the following structure (no extra formatting or markdown blocks outside the JSON):
-{
-  "recommendedBidId": "the_best_matching_bid_uuid",
-  "justification": "A short, professional justification explaining why this bid is the best match."
-}`;
-
-      const apiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: "application/json" }
-        })
-      });
-
-      if (apiResponse.ok) {
-        const responseData = (await apiResponse.json()) as any;
-        const textResponse = responseData?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (textResponse) {
-          const parsedRes = JSON.parse(textResponse);
-          if (parsedRes.recommendedBidId && bids.some(b => b.id === parsedRes.recommendedBidId)) {
-            recommendedBidId = parsedRes.recommendedBidId;
-            justification = parsedRes.justification;
-          }
-        }
-      }
-    } catch (err) {
-      req.log?.error(err, "Gemini smart-match engine request failed");
+    if (!parsedRes.recommendedBidId || !bids.some((b) => b.id === parsedRes.recommendedBidId)) {
+      throw new GeminiServiceError(
+        "Smart Match returned an unrecognized bid reference. Please try again.",
+        502,
+        "GEMINI_INVALID_SELECTION"
+      );
     }
-  } else {
-    // Intelligent matching local fallback (fully deterministic)
-    let bestScore = -Infinity;
-    const maxBudget = Number(requirement.maxBudget);
 
-    for (const b of bids) {
-      const bidAmount = Number(b.bidAmount);
-      
-      // 1. Budget efficiency score (prefer bids close to or slightly below budget, penalize high over-budgets)
-      let priceScore = 0;
-      if (bidAmount <= maxBudget) {
-        priceScore = 50 * (1 - bidAmount / maxBudget); // up to 50 points
-      } else {
-        priceScore = -30 * (bidAmount / maxBudget - 1); // negative score for over-budget
-      }
-
-      // 2. Timeline efficiency score (timelines like "14 days", "7 days" parsed for comparison)
-      let days = 30;
-      const match = b.estimatedCompletion.match(/(\d+)/);
-      if (match) {
-        days = parseInt(match[0], 10);
-      }
-      const timelineScore = Math.max(0, 30 - days); // up to 30 points (shorter is better)
-
-      // 3. CustomData alignment (e.g. matching tech stacks or keywords between bid message and customData)
-      let alignmentScore = 0;
-      const customDataStr = JSON.stringify(requirement.customData || "").toLowerCase();
-      const messageStr = b.message.toLowerCase();
-      const keywords = ["react", "node", "typescript", "rcc", "freight", "cargo", "gst", "audit"];
-      for (const kw of keywords) {
-        if (customDataStr.includes(kw) && messageStr.includes(kw)) {
-          alignmentScore += 10;
-        }
-      }
-
-      const totalScore = priceScore + timelineScore + alignmentScore;
-      if (totalScore > bestScore) {
-        bestScore = totalScore;
-        recommendedBidId = b.id;
-        
-        let reasoning = `This bid offers a competitive pricing of ₹${bidAmount} (budget: ₹${maxBudget}) and a reliable timeline of ${b.estimatedCompletion}.`;
-        if (alignmentScore > 0) {
-          reasoning += ` The contractor shows strong technical alignment with the sector's specific project constraints.`;
-        }
-        justification = reasoning;
-      }
-    }
+    res.json({
+      recommendedBidId: parsedRes.recommendedBidId,
+      justification:
+        String(parsedRes.justification ?? "").trim() ||
+        "Recommended based on budget competitiveness, timeline, and scope alignment.",
+    });
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    req.log?.error(err, "Gemini smart-match engine request failed");
+    res.status(classified.statusCode).json({
+      error: classified.message,
+      code: classified.code,
+    });
   }
-
-  res.json({ recommendedBidId, justification });
 });
 
 router.post("/requirements/:id/repost", requireAuth, async (req, res): Promise<void> => {
@@ -717,6 +731,173 @@ router.post("/requirements/:id/repost", requireAuth, async (req, res): Promise<v
   const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, reposted.buyerId));
 
   res.status(201).json(formatReq(reposted, cat, buyer, 0, null));
+});
+
+/**
+ * Provider submits milestone completion proof (note + validated http/https evidence URL).
+ */
+router.post("/requirements/:id/milestones/:milestoneId/submit-proof", requireAuth, async (req, res): Promise<void> => {
+  const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const milestoneId = Array.isArray(req.params.milestoneId) ? req.params.milestoneId[0] : req.params.milestoneId;
+
+  const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, id));
+  if (!requirement) { res.status(404).json({ error: "Requirement not found" }); return; }
+  if (!requirement.winningBidId) {
+    res.status(400).json({ error: "Milestone proof can only be submitted after a winning bid is accepted." });
+    return;
+  }
+
+  const [winningBid] = await db.select().from(bidsTable).where(eq(bidsTable.id, requirement.winningBidId));
+  if (!winningBid || winningBid.providerId !== req.user!.userId) {
+    res.status(403).json({ error: "Only the awarded contractor can submit milestone proof." });
+    return;
+  }
+
+  const proofNote = typeof req.body?.proofNote === "string" ? req.body.proofNote.trim().slice(0, 1000) : "";
+  const rawProofUrl = typeof req.body?.proofUrl === "string" ? req.body.proofUrl.trim() : "";
+  if (proofNote.length < 5) {
+    res.status(400).json({ error: "Provide a brief completion note (at least 5 characters)." });
+    return;
+  }
+  if (rawProofUrl && !isSafeHttpUrl(rawProofUrl)) {
+    res.status(400).json({ error: "Proof URL must be a valid http:// or https:// link." });
+    return;
+  }
+
+  const existingCustomData =
+    requirement.customData && typeof requirement.customData === "object"
+      ? { ...(requirement.customData as Record<string, unknown>) }
+      : {};
+  const milestones = extractMilestones(existingCustomData);
+  const targetIdx = milestones.findIndex((m) => m.id === milestoneId);
+  if (targetIdx === -1) {
+    res.status(404).json({ error: "Milestone not found" });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  milestones[targetIdx] = {
+    ...milestones[targetIdx],
+    status: "proof_submitted",
+    proofNote,
+    proofUrl: rawProofUrl || null,
+    submittedAt: nowIso,
+  };
+  existingCustomData.__milestones = milestones;
+
+  await db
+    .update(requirementsTable)
+    .set({ customData: existingCustomData })
+    .where(eq(requirementsTable.id, id));
+
+  const [providerUser] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, req.user!.userId));
+
+  await notifyUser(
+    requirement.buyerId,
+    "milestone_proof_submitted",
+    `${providerUser?.name ?? "Contractor"} submitted completion proof for milestone "${milestones[targetIdx].title}".`,
+    { requirementId: id, milestoneId }
+  );
+
+  recordRequirementActivity({
+    id: `ms-proof-${milestoneId}-${Date.now()}`,
+    requirementId: id,
+    category: "status",
+    type: "milestone_proof_submitted",
+    title: `Milestone Proof Submitted: ${milestones[targetIdx].title}`,
+    description: proofNote,
+    actorName: providerUser?.name ?? "Contractor",
+    actorRole: "Contractor",
+    statusFrom: "pending",
+    statusTo: "proof_submitted",
+    timestamp: nowIso,
+  });
+
+  res.json({ milestone: milestones[targetIdx], milestones });
+});
+
+/**
+ * Buyer approves a milestone checkpoint or requests revision.
+ */
+router.post("/requirements/:id/milestones/:milestoneId/review", requireAuth, async (req, res): Promise<void> => {
+  const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const milestoneId = Array.isArray(req.params.milestoneId) ? req.params.milestoneId[0] : req.params.milestoneId;
+
+  const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, id));
+  if (!requirement) { res.status(404).json({ error: "Requirement not found" }); return; }
+  if (requirement.buyerId !== req.user!.userId) {
+    res.status(403).json({ error: "Only the requirement buyer can review milestones." });
+    return;
+  }
+
+  const decision = req.body?.decision === "approved" ? "approved" : req.body?.decision === "revision_requested" ? "revision_requested" : null;
+  if (!decision) {
+    res.status(400).json({ error: "Decision must be 'approved' or 'revision_requested'." });
+    return;
+  }
+  const reviewNote = typeof req.body?.reviewNote === "string" ? req.body.reviewNote.trim().slice(0, 1000) : null;
+
+  const existingCustomData =
+    requirement.customData && typeof requirement.customData === "object"
+      ? { ...(requirement.customData as Record<string, unknown>) }
+      : {};
+  const milestones = extractMilestones(existingCustomData);
+  const targetIdx = milestones.findIndex((m) => m.id === milestoneId);
+  if (targetIdx === -1) {
+    res.status(404).json({ error: "Milestone not found" });
+    return;
+  }
+
+  const prevStatus = milestones[targetIdx].status;
+  const nowIso = new Date().toISOString();
+  milestones[targetIdx] = {
+    ...milestones[targetIdx],
+    status: decision,
+    approvedAt: decision === "approved" ? nowIso : null,
+    reviewNote,
+  };
+  existingCustomData.__milestones = milestones;
+
+  await db
+    .update(requirementsTable)
+    .set({ customData: existingCustomData })
+    .where(eq(requirementsTable.id, id));
+
+  const [buyerUser] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, req.user!.userId));
+  if (requirement.winningBidId) {
+    const [winningBid] = await db.select().from(bidsTable).where(eq(bidsTable.id, requirement.winningBidId));
+    if (winningBid) {
+      await notifyUser(
+        winningBid.providerId,
+        "milestone_reviewed",
+        `Buyer ${decision === "approved" ? "approved" : "requested revision on"} milestone "${milestones[targetIdx].title}".`,
+        { requirementId: id, milestoneId, decision }
+      );
+    }
+  }
+
+  recordRequirementActivity({
+    id: `ms-review-${milestoneId}-${Date.now()}`,
+    requirementId: id,
+    category: "status",
+    type: decision === "approved" ? "milestone_approved" : "milestone_revision_requested",
+    title:
+      decision === "approved"
+        ? `Milestone Signed Off: ${milestones[targetIdx].title}`
+        : `Milestone Revision Requested: ${milestones[targetIdx].title}`,
+    description:
+      reviewNote ||
+      (decision === "approved"
+        ? "Buyer verified milestone deliverables and signed off."
+        : "Buyer requested revisions before milestone sign-off."),
+    actorName: buyerUser?.name ?? "Buyer",
+    actorRole: "Buyer",
+    statusFrom: prevStatus,
+    statusTo: decision,
+    timestamp: nowIso,
+  });
+
+  res.json({ milestone: milestones[targetIdx], milestones });
 });
 
 export default router;

@@ -2,11 +2,12 @@ import { Router, type IRouter } from "express";
 import { and, eq, avg, count } from "drizzle-orm";
 import { db, usersTable, reviewsTable, bidsTable, providerSubscriptionsTable } from "@omnibid/db";
 import { UpdateUserBody } from "@omnibid/api-zod";
-import { requireAuth } from "../middlewares/auth";
+import { requireAuth, optionalAuth } from "../middlewares/auth";
+import { isAdminIdentity, isSafeHttpUrl } from "../lib/security.js";
 
 const router: IRouter = Router();
 
-router.get("/users/:id", async (req, res): Promise<void> => {
+router.get("/users/:id", optionalAuth, async (req, res): Promise<void> => {
   const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
 
   const [user] = await db.select().from(usersTable).where(eq(usersTable.id, id));
@@ -14,6 +15,9 @@ router.get("/users/:id", async (req, res): Promise<void> => {
     res.status(404).json({ error: "User not found" });
     return;
   }
+
+  const canViewPrivateContact =
+    req.user?.userId === id || isAdminIdentity(req.user);
 
   const [reviewStats] = await db
     .select({ count: count(), avg: avg(reviewsTable.rating) })
@@ -33,12 +37,12 @@ router.get("/users/:id", async (req, res): Promise<void> => {
   res.json({
     id: user.id,
     name: user.name,
-    email: user.email,
-    phone: user.phone,
+    email: canViewPrivateContact ? user.email : null,
+    phone: canViewPrivateContact ? user.phone : null,
     role: user.role,
     city: user.city,
     state: user.state,
-    pincode: user.pincode,
+    pincode: canViewPrivateContact ? user.pincode : null,
     avatarUrl: user.avatarUrl,
     trustScore: user.trustScore,
     isVerified: user.isVerified,
@@ -62,6 +66,11 @@ router.patch("/users/:id/update", requireAuth, async (req, res): Promise<void> =
   const parsed = UpdateUserBody.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.message });
+    return;
+  }
+
+  if (parsed.data.avatarUrl && !isSafeHttpUrl(parsed.data.avatarUrl)) {
+    res.status(400).json({ error: "Invalid avatar URL. Must be a valid http or https URL." });
     return;
   }
 

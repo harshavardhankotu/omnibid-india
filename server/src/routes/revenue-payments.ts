@@ -5,42 +5,37 @@ import { z } from "zod";
 import { eq, and } from "drizzle-orm";
 import { db } from "../db/connection.js";
 import { revenue_transactions, users, requirements, bids, webhook_events } from "../db/schema.js";
-import { optionalAuth } from "../middlewares/auth.js";
+import { requireAuth, optionalAuth } from "../middlewares/auth.js";
 import { liveAffiliateConfig } from "./affiliate.js";
 import { selfDrivingTendersMap } from "../services/autonomous-engine.js";
+import {
+  isAdminIdentity,
+  isConfiguredSecret,
+  verifyHmacSha256TimingSafe,
+} from "../lib/security.js";
 
 const router: IRouter = Router();
 
-// In-memory resilient fallback store in case Supabase remote DB is unreachable or during unit testing
-const memRevenueTransactions = new Map<string, any>();
-const memWebhookEvents = new Set<string>();
-const memUsers = new Map<string, any>();
-const memRequirements = new Map<string, any>();
+function getConfiguredRazorpay(): { client: Razorpay; keyId: string; keySecret: string } | null {
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!isConfiguredSecret(keyId) || !isConfiguredSecret(keySecret)) {
+    return null;
+  }
+  return {
+    client: new Razorpay({ key_id: keyId, key_secret: keySecret }),
+    keyId,
+    keySecret,
+  };
+}
 
-// Razorpay client initialization with test fallback
-const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || "rzp_test_omnibid_dummy_key";
-const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || "dummy_secret_for_tests_123456789";
-
-const razorpay = new Razorpay({
-  key_id: RAZORPAY_KEY_ID,
-  key_secret: RAZORPAY_KEY_SECRET,
-});
-
-const isTestKey =
-  RAZORPAY_KEY_ID.includes("dummy") ||
-  RAZORPAY_KEY_ID.includes("mock") ||
-  RAZORPAY_KEY_SECRET.includes("dummy") ||
-  process.env.NODE_ENV !== "production";
-
-// Validation schema for /create-order
+// Validation schema for /create-order (never accept client-supplied userId or bidAmount)
 const CreateOrderSchema = z
   .object({
     type: z.enum(["lead_unlock", "pro_subscription", "escrow_deposit"]),
-    requirementId: z.string().optional(),
-    bidId: z.string().optional(),
-    sellerGstinOrPan: z.string().optional(),
-    bidAmount: z.number().optional(),
-    userId: z.string().optional(),
+    requirementId: z.string().uuid().optional(),
+    bidId: z.string().uuid().optional(),
+    sellerGstinOrPan: z.string().max(20).optional(),
   })
   .refine(
     (data) => {
@@ -54,20 +49,18 @@ const CreateOrderSchema = z
   );
 
 /**
- * Helper to resolve TDS rate under Section 194C:
- * If 4th char is 'C', 2% corporate TDS, otherwise 1% individual TDS. Default 1% if not company.
+ * Helper to resolve TDS rate estimate under Section 194C (NEEDS PROFESSIONAL REVIEW):
+ * If 4th char of PAN is 'C', 2% corporate TDS, otherwise 1% individual TDS.
  */
 export function calculate194CTdsRate(sellerGstinOrPan?: string): number {
   if (!sellerGstinOrPan) return 0.01;
   const clean = sellerGstinOrPan.trim().toUpperCase();
 
-  // If GSTIN (15 chars, PAN is characters 3 to 12, 0-indexed chars 2..11; 4th char of PAN is index 5)
   if (clean.length === 15) {
     if (clean.charAt(5) === "C") return 0.02;
     return 0.01;
   }
 
-  // If PAN (10 chars, 4th char is index 3)
   if (clean.length >= 4) {
     if (clean.charAt(3) === "C") return 0.02;
     return 0.01;
@@ -87,19 +80,14 @@ async function handleCreateOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const { type, requirementId, bidId, sellerGstinOrPan, bidAmount: rawBidAmount } = parseResult.data;
-
-    // Resolve authenticated user ID or fallback
-    let userId = req.user?.userId || parseResult.data.userId;
-    if (!userId) {
-      try {
-        const [firstUser] = await db.select({ id: users.id }).from(users).limit(1);
-        userId = firstUser?.id;
-      } catch {}
-      if (!userId) {
-        userId = "00000000-0000-0000-0000-000000000001";
-      }
+    const rzp = getConfiguredRazorpay();
+    if (!rzp) {
+      res.status(503).json({ error: "Payment gateway is not configured." });
+      return;
     }
+
+    const { type, requirementId, bidId, sellerGstinOrPan } = parseResult.data;
+    const userId = req.user!.userId;
 
     let grossAmountPaise = 0;
     let platformFeePaise = 0;
@@ -107,74 +95,68 @@ async function handleCreateOrder(req: Request, res: Response): Promise<void> {
     let netSettlementPaise = 0;
 
     if (type === "lead_unlock") {
-      // gross = 9900 paise (₹99), platform_fee = 9900 paise, tds = 0, net = 0
-      grossAmountPaise = 9900;
+      grossAmountPaise = 9900; // ₹99
       platformFeePaise = 9900;
       tdsPaise = 0;
       netSettlementPaise = 0;
     } else if (type === "pro_subscription") {
-      // gross = 99900 paise (₹999), platform_fee = 99900 paise, tds = 0, net = 0
-      grossAmountPaise = 99900;
+      grossAmountPaise = 99900; // ₹999
       platformFeePaise = 99900;
       tdsPaise = 0;
       netSettlementPaise = 0;
     } else if (type === "escrow_deposit") {
-      let resolvedBidAmount = Number(rawBidAmount || 0);
-
-      // Fetch bid from DB if available
-      if (bidId) {
-        try {
-          const [bidRecord] = await db.select().from(bids).where(eq(bids.id, bidId));
-          if (bidRecord) {
-            resolvedBidAmount = Number(bidRecord.bid_amount || bidRecord.amount_inr || resolvedBidAmount);
-          }
-        } catch {
-          // Ignore DB lookup failure if mock bidId or DB offline
-        }
+      if (!requirementId || !bidId) {
+        res.status(400).json({ error: "requirementId and bidId are required" });
+        return;
       }
 
-      if (resolvedBidAmount <= 0 && requirementId) {
-        try {
-          const [reqRecord] = await db.select().from(requirements).where(eq(requirements.id, requirementId));
-          if (reqRecord) {
-            resolvedBidAmount = Number(reqRecord.budget || reqRecord.budget_inr || 25000);
-          }
-        } catch {}
+      const [reqRecord] = await db.select().from(requirements).where(eq(requirements.id, requirementId));
+      if (!reqRecord) {
+        res.status(404).json({ error: "Requirement not found" });
+        return;
+      }
+      if (reqRecord.buyer_id !== userId && !isAdminIdentity(req.user)) {
+        res.status(403).json({ error: "Only the requirement buyer can initiate a milestone payment order" });
+        return;
       }
 
-      if (resolvedBidAmount <= 0) {
-        resolvedBidAmount = 25000;
+      const [bidRecord] = await db
+        .select()
+        .from(bids)
+        .where(and(eq(bids.id, bidId), eq(bids.requirement_id, requirementId)));
+      if (!bidRecord) {
+        res.status(404).json({ error: "Persisted bid record not found for this requirement" });
+        return;
       }
 
-      // Calculations:
-      // Gross = bidAmount * 100 paise
-      // Platform Fee = 2% of gross paise
-      // TDS Section 194C = if bidAmount > 30000, 1% or 2% of gross paise (based on 4th char of PAN/GSTIN)
-      // Net Provider Settlement = gross - platform_fee - tds
-      grossAmountPaise = Math.round(resolvedBidAmount * 100);
-      platformFeePaise = Math.round(grossAmountPaise * 0.02);
+      const persistedBidAmount = Number(bidRecord.bid_amount || bidRecord.amount_inr || 0);
+      if (!Number.isFinite(persistedBidAmount) || persistedBidAmount <= 0) {
+        res.status(400).json({ error: "Invalid persisted bid amount" });
+        return;
+      }
 
-      const tdsRate = calculate194CTdsRate(sellerGstinOrPan);
-      tdsPaise = resolvedBidAmount > 30000 ? Math.round(grossAmountPaise * tdsRate) : 0;
-      netSettlementPaise = grossAmountPaise - platformFeePaise - tdsPaise;
+      grossAmountPaise = Math.round(persistedBidAmount * 100);
+      platformFeePaise = Math.round((grossAmountPaise * 200) / 10000); // 2%
+      const tdsRateBps = calculate194CTdsRate(sellerGstinOrPan) === 0.02 ? 200 : 100;
+      tdsPaise = grossAmountPaise > 3000000 ? Math.round((grossAmountPaise * tdsRateBps) / 10000) : 0;
+      netSettlementPaise = Math.max(0, grossAmountPaise - platformFeePaise - tdsPaise);
     }
 
-    // Create Razorpay order via razorpay.orders.create or mock order if test keys
-    let orderId = `order_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const order = await rzp.client.orders.create({
+      amount: grossAmountPaise,
+      currency: "INR",
+      receipt: `rcpt_${Date.now().toString(36)}`,
+      notes: {
+        type,
+        userId,
+        requirementId: requirementId || "",
+        bidId: bidId || "",
+      },
+    });
 
-    if (!isTestKey) {
-      try {
-        const order = await razorpay.orders.create({
-          amount: grossAmountPaise,
-          currency: "INR",
-          receipt: `rcpt_${Date.now()}`,
-        });
-        if (order?.id) {
-          orderId = order.id;
-        }
-      } catch (error) {
-        console.warn("Failed to create live Razorpay order, using mock order ID:", error);
-      }
+    if (!order?.id) {
+      res.status(502).json({ error: "Payment gateway did not return a valid order ID." });
+      return;
     }
 
     const transactionRecord = {
@@ -186,7 +168,7 @@ async function handleCreateOrder(req: Request, res: Response): Promise<void> {
       platform_fee_paise: platformFeePaise,
       tds_194c_paise: tdsPaise,
       net_settlement_paise: netSettlementPaise,
-      razorpay_order_id: orderId,
+      razorpay_order_id: order.id,
       status: "created" as const,
       metadata: {
         bidId: bidId || null,
@@ -197,27 +179,22 @@ async function handleCreateOrder(req: Request, res: Response): Promise<void> {
       updated_at: new Date(),
     };
 
-    // Attempt DB insert with resilient in-memory fallback
-    try {
-      await db.insert(revenue_transactions).values(transactionRecord);
-    } catch (dbErr) {
-      console.warn("Database unavailable, caching order in memory fallback:", (dbErr as any)?.message || dbErr);
-    }
-    memRevenueTransactions.set(orderId, transactionRecord);
+    // Fail closed if durable persistence fails
+    await db.insert(revenue_transactions).values(transactionRecord);
 
     res.status(200).json({
-      orderId,
+      orderId: order.id,
       grossAmountPaise,
       platformFeePaise,
       tdsPaise,
       netSettlementPaise,
-      keyId: RAZORPAY_KEY_ID,
+      keyId: rzp.keyId,
       currency: "INR",
       type,
     });
   } catch (error: any) {
     console.error("Error creating payment order:", error);
-    res.status(500).json({ error: error?.message || "Failed to create payment order" });
+    res.status(500).json({ error: "Failed to create payment order" });
   }
 }
 
@@ -233,109 +210,86 @@ async function handleVerifyCheckout(req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const secret = RAZORPAY_KEY_SECRET;
-    const generatedSignature = crypto
-      .createHmac("sha256", secret)
-      .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-      .digest("hex");
+    const rzp = getConfiguredRazorpay();
+    if (!rzp) {
+      res.status(503).json({ error: "Payment verification unavailable: gateway secret is not configured." });
+      return;
+    }
 
-    const isMatch = generatedSignature === razorpaySignature;
-    const isMockOrSimulated =
-      isTestKey ||
-      razorpaySignature === "mock_signature_valid" ||
-      razorpaySignature.startsWith("sim_") ||
-      razorpayOrderId.startsWith("order_");
+    // Constant-time HMAC-SHA256 verification (fail-closed, zero mock/prefix bypass)
+    const isMatch = verifyHmacSha256TimingSafe(
+      `${razorpayOrderId}|${razorpayPaymentId}`,
+      razorpaySignature,
+      rzp.keySecret
+    );
 
-    if (!isMatch && !isMockOrSimulated) {
+    if (!isMatch) {
       res.status(400).json({ error: "Invalid payment signature verification" });
       return;
     }
 
-    // Update revenue_transactions where razorpay_order_id = razorpayOrderId set status = 'paid'
-    let txn: any = null;
-    try {
-      const updatedRows = await db
+    const [existingTxn] = await db
+      .select()
+      .from(revenue_transactions)
+      .where(eq(revenue_transactions.razorpay_order_id, razorpayOrderId));
+
+    if (!existingTxn) {
+      res.status(404).json({ error: "Transaction order not found" });
+      return;
+    }
+
+    if (existingTxn.user_id !== req.user!.userId && !isAdminIdentity(req.user)) {
+      res.status(403).json({ error: "Forbidden — transaction belongs to another account" });
+      return;
+    }
+
+    if (existingTxn.status === "paid") {
+      res.status(200).json({ success: true, message: "Payment already verified (idempotent)" });
+      return;
+    }
+
+    const [txn] = await db
+      .update(revenue_transactions)
+      .set({
+        status: "paid",
+        razorpay_payment_id: razorpayPaymentId,
+        updated_at: new Date(),
+      })
+      .where(eq(revenue_transactions.id, existingTxn.id))
+      .returning();
+
+    if (txn.type === "lead_unlock") {
+      const updatedMeta = {
+        ...((txn.metadata as Record<string, any>) || {}),
+        unlocked: true,
+        unlocked_at: new Date().toISOString(),
+        unlocked_by: txn.user_id,
+      };
+      await db
         .update(revenue_transactions)
+        .set({ metadata: updatedMeta, updated_at: new Date() })
+        .where(eq(revenue_transactions.id, txn.id));
+    } else if (txn.type === "pro_subscription") {
+      // Subscription payment grants ONLY subscription tier — NEVER sets identity/KYC/DigiLocker fields
+      const proExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      await db
+        .update(users)
         .set({
-          status: "paid",
-          razorpay_payment_id: razorpayPaymentId,
-          updated_at: new Date(),
-        })
-        .where(eq(revenue_transactions.razorpay_order_id, razorpayOrderId))
-        .returning();
-
-      txn = updatedRows[0];
-    } catch (dbErr) {
-      console.warn("DB update failed, using in-memory transaction record:", (dbErr as any)?.message || dbErr);
-    }
-
-    if (!txn) {
-      txn = memRevenueTransactions.get(razorpayOrderId);
-      if (txn) {
-        txn.status = "paid";
-        txn.razorpay_payment_id = razorpayPaymentId;
-        txn.updated_at = new Date();
-      }
-    }
-
-    // Apply state transitions
-    if (txn) {
-      if (txn.type === "lead_unlock") {
-        // Record unlock in transaction metadata
-        const updatedMeta = {
-          ...((txn.metadata as Record<string, any>) || {}),
-          unlocked: true,
-          unlocked_at: new Date().toISOString(),
-          unlocked_by: txn.user_id,
-        };
-        try {
-          await db
-            .update(revenue_transactions)
-            .set({
-              metadata: updatedMeta,
-              updated_at: new Date(),
-            })
-            .where(eq(revenue_transactions.id, txn.id));
-        } catch {}
-        txn.metadata = updatedMeta;
-      } else if (txn.type === "pro_subscription") {
-        // Update user subscription_tier = 'pro', digilocker_verified = true, pro_expires_at = NOW() + 30 days
-        const proExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-        try {
-          await db
-            .update(users)
-            .set({
-              subscription_tier: "pro",
-              digilocker_verified: true,
-              pro_expires_at: proExpiresAt,
-            })
-            .where(eq(users.id, txn.user_id));
-        } catch {}
-        memUsers.set(txn.user_id, {
           subscription_tier: "pro",
-          digilocker_verified: true,
           pro_expires_at: proExpiresAt,
-        });
-      } else if (txn.type === "escrow_deposit") {
-        // Update requirement status to 'in_escrow'
-        if (txn.requirement_id) {
-          try {
-            await db
-              .update(requirements)
-              .set({
-                status: "in_escrow",
-              })
-              .where(eq(requirements.id, txn.requirement_id));
-          } catch {}
-          memRequirements.set(txn.requirement_id, { status: "in_escrow" });
-        }
-      }
+        })
+        .where(eq(users.id, txn.user_id));
+    } else if (txn.type === "escrow_deposit" && txn.requirement_id) {
+      await db
+        .update(requirements)
+        .set({ status: "in_escrow" })
+        .where(eq(requirements.id, txn.requirement_id));
     }
 
     res.status(200).json({ success: true, message: "Payment verified successfully" });
   } catch (error: any) {
     console.error("Error verifying payment checkout:", error);
-    res.status(500).json({ error: error?.message || "Failed to verify checkout" });
+    res.status(500).json({ error: "Failed to verify checkout" });
   }
 }
 
@@ -344,134 +298,125 @@ async function handleVerifyCheckout(req: Request, res: Response): Promise<void> 
  */
 async function handleVerifyWebhook(req: Request, res: Response): Promise<void> {
   try {
-    const signature = req.headers["x-razorpay-signature"] as string;
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || RAZORPAY_KEY_SECRET;
+    const signature = req.headers["x-razorpay-signature"] as string | undefined;
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+
+    if (!isConfiguredSecret(webhookSecret)) {
+      res.status(503).json({ error: "Razorpay webhook secret is not configured" });
+      return;
+    }
 
     const rawBody = (req as any).rawBody;
-    const bodyString = rawBody
-      ? typeof rawBody === "string"
-        ? rawBody
-        : rawBody.toString("utf-8")
-      : JSON.stringify(req.body);
+    if (!rawBody) {
+      res.status(400).json({ error: "Raw request body unavailable for signature verification" });
+      return;
+    }
 
-    const isMock = isTestKey || !signature;
-
-    if (!isMock && signature) {
-      const expected = crypto.createHmac("sha256", webhookSecret).update(bodyString).digest("hex");
-      if (expected !== signature) {
-        res.status(400).json({ error: "Invalid Razorpay webhook signature" });
-        return;
-      }
+    const isValid = verifyHmacSha256TimingSafe(rawBody, signature, webhookSecret);
+    if (!isValid) {
+      res.status(400).json({ error: "Invalid Razorpay webhook signature" });
+      return;
     }
 
     const { event, payload } = req.body || {};
     const eventId =
-      (req.body?.event_id as string) ||
       (req.headers["x-razorpay-event-id"] as string) ||
-      (req.body?.id as string) ||
-      `evt_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      (req.body?.event_id as string) ||
+      (req.body?.id as string);
 
-    // Idempotency replay check
-    let alreadyProcessed = memWebhookEvents.has(eventId);
-    if (!alreadyProcessed) {
-      try {
-        const [existingEvent] = await db.select().from(webhook_events).where(eq(webhook_events.id, eventId));
-        if (existingEvent) alreadyProcessed = true;
-      } catch {}
-    }
-
-    if (alreadyProcessed) {
-      res.status(200).json({ success: true, message: "Webhook event already processed" });
+    if (!eventId) {
+      res.status(400).json({ error: "Missing webhook event identity" });
       return;
     }
 
-    memWebhookEvents.add(eventId);
-    try {
-      await db.insert(webhook_events).values({
+    // Durable atomic idempotency check in PostgreSQL
+    const [inserted] = await db
+      .insert(webhook_events)
+      .values({
         id: eventId,
         event_type: event || "unknown",
         resource_id: payload?.payment?.entity?.id || payload?.order?.entity?.id || null,
         payload: req.body,
         processed_at: new Date(),
-      });
-    } catch {}
+      })
+      .onConflictDoNothing()
+      .returning();
+
+    if (!inserted) {
+      res.status(200).json({ success: true, message: "Webhook event already processed" });
+      return;
+    }
 
     if (event === "payment.captured" || event === "order.paid") {
-      const orderId = payload?.payment?.entity?.order_id || payload?.order?.entity?.id;
-      const paymentId = payload?.payment?.entity?.id || `pay_${Date.now()}`;
+      const paymentEntity = payload?.payment?.entity;
+      const orderEntity = payload?.order?.entity;
+      const orderId = paymentEntity?.order_id || orderEntity?.id;
+      const paymentId = paymentEntity?.id;
+      const reportedAmountPaise = Number(paymentEntity?.amount ?? orderEntity?.amount_paid ?? 0);
+      const reportedCurrency = String(paymentEntity?.currency ?? orderEntity?.currency ?? "").toUpperCase();
 
-      if (orderId) {
-        let txn: any = null;
-        try {
-          const updated = await db
+      if (!orderId || !paymentId) {
+        res.status(400).json({ error: "Missing order_id or payment_id in webhook payload" });
+        return;
+      }
+
+      if (reportedCurrency !== "INR") {
+        res.status(400).json({ error: "Unsupported payment currency" });
+        return;
+      }
+
+      const [existingTxn] = await db
+        .select()
+        .from(revenue_transactions)
+        .where(eq(revenue_transactions.razorpay_order_id, orderId));
+
+      if (!existingTxn) {
+        res.status(404).json({ error: "Matching order not found" });
+        return;
+      }
+
+      if (reportedAmountPaise !== Number(existingTxn.gross_amount_paise)) {
+        res.status(400).json({ error: "Webhook payment amount does not match persisted order total" });
+        return;
+      }
+
+      const [txn] = await db
+        .update(revenue_transactions)
+        .set({
+          status: "paid",
+          razorpay_payment_id: paymentId,
+          updated_at: new Date(),
+        })
+        .where(eq(revenue_transactions.id, existingTxn.id))
+        .returning();
+
+      if (txn) {
+        if (txn.type === "lead_unlock") {
+          const updatedMeta = {
+            ...((txn.metadata as Record<string, any>) || {}),
+            unlocked: true,
+            unlocked_at: new Date().toISOString(),
+            unlocked_by: txn.user_id,
+          };
+          await db
             .update(revenue_transactions)
+            .set({ metadata: updatedMeta, updated_at: new Date() })
+            .where(eq(revenue_transactions.id, txn.id));
+        } else if (txn.type === "pro_subscription") {
+          // Subscription payment grants ONLY subscription tier — NEVER sets KYC/DigiLocker fields
+          const proExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+          await db
+            .update(users)
             .set({
-              status: "paid",
-              razorpay_payment_id: paymentId,
-              updated_at: new Date(),
-            })
-            .where(eq(revenue_transactions.razorpay_order_id, orderId))
-            .returning();
-          txn = updated[0];
-        } catch {}
-
-        if (!txn) {
-          txn = memRevenueTransactions.get(orderId);
-          if (txn) {
-            txn.status = "paid";
-            txn.razorpay_payment_id = paymentId;
-            txn.updated_at = new Date();
-          }
-        }
-
-        if (txn) {
-          if (txn.type === "lead_unlock") {
-            const updatedMeta = {
-              ...((txn.metadata as Record<string, any>) || {}),
-              unlocked: true,
-              unlocked_at: new Date().toISOString(),
-              unlocked_by: txn.user_id,
-            };
-            try {
-              await db
-                .update(revenue_transactions)
-                .set({
-                  metadata: updatedMeta,
-                  updated_at: new Date(),
-                })
-                .where(eq(revenue_transactions.id, txn.id));
-            } catch {}
-            txn.metadata = updatedMeta;
-          } else if (txn.type === "pro_subscription") {
-            const proExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-            try {
-              await db
-                .update(users)
-                .set({
-                  subscription_tier: "pro",
-                  digilocker_verified: true,
-                  pro_expires_at: proExpiresAt,
-                })
-                .where(eq(users.id, txn.user_id));
-            } catch {}
-            memUsers.set(txn.user_id, {
               subscription_tier: "pro",
-              digilocker_verified: true,
               pro_expires_at: proExpiresAt,
-            });
-          } else if (txn.type === "escrow_deposit") {
-            if (txn.requirement_id) {
-              try {
-                await db
-                  .update(requirements)
-                  .set({
-                    status: "in_escrow",
-                  })
-                  .where(eq(requirements.id, txn.requirement_id));
-              } catch {}
-              memRequirements.set(txn.requirement_id, { status: "in_escrow" });
-            }
-          }
+            })
+            .where(eq(users.id, txn.user_id));
+        } else if (txn.type === "escrow_deposit" && txn.requirement_id) {
+          await db
+            .update(requirements)
+            .set({ status: "in_escrow" })
+            .where(eq(requirements.id, txn.requirement_id));
         }
       }
     }
@@ -479,22 +424,23 @@ async function handleVerifyWebhook(req: Request, res: Response): Promise<void> {
     res.status(200).json({ success: true, message: "Webhook processed successfully" });
   } catch (error: any) {
     console.error("Error processing Razorpay webhook:", error);
-    res.status(500).json({ error: error?.message || "Failed to process webhook" });
+    res.status(500).json({ error: "Failed to process webhook" });
   }
 }
 
 /**
  * GET /api/payments/upi-config
- * Returns active merchant UPI receiver ID and Razorpay operating mode
+ * Returns active merchant UPI receiver ID and Razorpay operating mode (public key only, never secrets)
  */
-async function handleGetUpiConfig(req: Request, res: Response): Promise<void> {
-  const merchantUpiId = liveAffiliateConfig.merchantUpiId || process.env.MERCHANT_UPI_ID || "omnibid@okaxis";
-  const isLiveRazorpay = RAZORPAY_KEY_ID.startsWith("rzp_live_");
+async function handleGetUpiConfig(_req: Request, res: Response): Promise<void> {
+  const merchantUpiId = liveAffiliateConfig.merchantUpiId || process.env.MERCHANT_UPI_ID || "";
+  const publicKeyId = process.env.RAZORPAY_KEY_ID || "";
+  const isLiveRazorpay = publicKeyId.startsWith("rzp_live_");
 
   res.status(200).json({
     success: true,
     merchantUpiId,
-    razorpayKeyId: RAZORPAY_KEY_ID,
+    razorpayKeyId: isConfiguredSecret(publicKeyId) ? publicKeyId : null,
     isLiveRazorpay,
     supportedUpiApps: ["Google Pay", "PhonePe", "Paytm", "BHIM", "CRED"],
   });
@@ -502,49 +448,83 @@ async function handleGetUpiConfig(req: Request, res: Response): Promise<void> {
 
 /**
  * POST /api/payments/generate-upi-qr
- * Generates a dynamic zero-MDR NPCI UPI Intent URI and QR code for direct bank settlement
+ * Generates a dynamic NPCI UPI Intent URI with server-derived pricing for manual reconciliation.
  */
 async function handleGenerateUpiQr(req: Request, res: Response): Promise<void> {
   try {
-    const { type, requirementId, bidId, amountInr: customAmount } = req.body;
+    const parsed = z
+      .object({
+        type: z.enum(["lead_unlock", "pro_subscription", "escrow_deposit"]).default("lead_unlock"),
+        requirementId: z.string().uuid().optional(),
+        bidId: z.string().uuid().optional(),
+      })
+      .safeParse(req.body);
 
-    let amountInr = 99; // Lead unlock standard: ₹99
-    if (type === "pro_subscription") {
-      amountInr = 999; // Pro monthly subscription: ₹999
-    } else if (type === "escrow_deposit") {
-      amountInr = customAmount || 25000;
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid UPI QR request" });
+      return;
     }
 
-    const merchantUpiId = liveAffiliateConfig.merchantUpiId || process.env.MERCHANT_UPI_ID || "omnibid@okaxis";
-    const transactionId = `tx_upi_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const { type, requirementId, bidId } = parsed.data;
+    const userId = req.user!.userId;
+
+    let amountPaise = 9900; // ₹99 lead unlock
+    if (type === "pro_subscription") {
+      amountPaise = 99900; // ₹999 Pro monthly
+    } else if (type === "escrow_deposit") {
+      if (!requirementId || !bidId) {
+        res.status(400).json({ error: "requirementId and bidId are required for milestone payment QR" });
+        return;
+      }
+      const [bidRecord] = await db
+        .select()
+        .from(bids)
+        .where(and(eq(bids.id, bidId), eq(bids.requirement_id, requirementId)));
+      if (!bidRecord) {
+        res.status(404).json({ error: "Persisted bid record not found" });
+        return;
+      }
+      amountPaise = Math.round(Number(bidRecord.bid_amount || bidRecord.amount_inr || 0) * 100);
+      if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
+        res.status(400).json({ error: "Invalid persisted bid amount" });
+        return;
+      }
+    }
+
+    const merchantUpiId = liveAffiliateConfig.merchantUpiId || process.env.MERCHANT_UPI_ID || "";
+    if (!merchantUpiId) {
+      res.status(503).json({ error: "Merchant UPI ID is not configured." });
+      return;
+    }
+
+    const amountInr = amountPaise / 100;
+    const transactionId = crypto.randomUUID();
     const shortReqId = (requirementId || "lead").replace(/[^a-zA-Z0-9]/g, "").substring(0, 8);
     const note = `OmniBid_${type}_${shortReqId}`;
 
-    const upiUri = `upi://pay?pa=${encodeURIComponent(merchantUpiId)}&pn=OmniBid%20India&am=${amountInr}&cu=INR&tn=${encodeURIComponent(note)}`;
+    const upiUri = `upi://pay?pa=${encodeURIComponent(merchantUpiId)}&pn=OmniBid%20India&am=${amountInr.toFixed(2)}&cu=INR&tn=${encodeURIComponent(note)}`;
     const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=260x260&margin=8&data=${encodeURIComponent(upiUri)}`;
 
-    const txnRecord = {
+    await db.insert(revenue_transactions).values({
       id: transactionId,
-      user_id: req.user?.userId || "00000000-0000-0000-0000-000000000001",
+      user_id: userId,
       requirement_id: requirementId || null,
-      type: type || "lead_unlock",
-      gross_amount_paise: amountInr * 100,
-      platform_fee_paise: type === "escrow_deposit" ? Math.round(amountInr * 100 * 0.02) : amountInr * 100,
+      type,
+      gross_amount_paise: amountPaise,
+      platform_fee_paise: type === "escrow_deposit" ? Math.round((amountPaise * 200) / 10000) : amountPaise,
       tds_194c_paise: 0,
       net_settlement_paise: 0,
-      razorpay_order_id: transactionId,
+      razorpay_order_id: `upi_${transactionId.slice(0, 16)}`,
       status: "pending_utr_verification",
       metadata: {
         method: "direct_upi_qr",
         merchantUpiId,
         note,
-        amountInr,
+        amountPaise,
       },
       created_at: new Date(),
       updated_at: new Date(),
-    };
-
-    memRevenueTransactions.set(transactionId, txnRecord);
+    });
 
     res.status(200).json({
       success: true,
@@ -553,30 +533,39 @@ async function handleGenerateUpiQr(req: Request, res: Response): Promise<void> {
       qrImageUrl,
       amountInr,
       merchantUpiId,
-      type: type || "lead_unlock",
+      type,
       note,
-      instructions: "Scan with any UPI app (GPay, PhonePe, Paytm, BHIM). After paying, submit the 12-digit UTR for instant access.",
+      instructions:
+        "Scan with any UPI app. After paying, submit the 12-digit UTR to queue manual bank reconciliation. Access is granted only after verified payment confirmation.",
     });
   } catch (error: any) {
     console.error("Error generating UPI QR:", error);
-    res.status(500).json({ error: error?.message || "Failed to generate UPI QR" });
+    res.status(500).json({ error: "Failed to generate UPI QR" });
   }
 }
 
 /**
  * POST /api/payments/verify-utr
- * Verifies 12-digit bank reference (UTR) and immediately unlocks leads or upgrades account
+ * Records a user-submitted UTR strictly for manual bank reconciliation.
+ * Never marks a transaction 'paid' or grants paid access from an unverified UTR submission.
  */
 async function handleVerifyUtr(req: Request, res: Response): Promise<void> {
   try {
-    const { transactionId, utrNumber, requirementId, type } = req.body;
+    const parsed = z
+      .object({
+        transactionId: z.string().uuid(),
+        utrNumber: z.string().min(8).max(32),
+      })
+      .safeParse(req.body);
 
-    if (!utrNumber || typeof utrNumber !== "string") {
-      res.status(400).json({ error: "Missing or invalid UTR / UPI reference number." });
+    if (!parsed.success) {
+      res.status(400).json({
+        error: "Valid transactionId and UTR reference number (at least 8 alphanumeric characters) are required.",
+      });
       return;
     }
 
-    const cleanUtr = utrNumber.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const cleanUtr = parsed.data.utrNumber.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
     if (cleanUtr.length < 8) {
       res.status(400).json({
         error: "UTR / UPI reference number must be at least 8 alphanumeric characters (usually 12 digits).",
@@ -584,58 +573,59 @@ async function handleVerifyUtr(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    let txn = memRevenueTransactions.get(transactionId);
+    const [txn] = await db
+      .select()
+      .from(revenue_transactions)
+      .where(eq(revenue_transactions.id, parsed.data.transactionId));
+
     if (!txn) {
-      const fallbackTxId = transactionId || `tx_utr_${Date.now()}`;
-      txn = {
-        id: fallbackTxId,
-        user_id: req.user?.userId || "00000000-0000-0000-0000-000000000001",
-        requirement_id: requirementId || null,
-        type: type || "lead_unlock",
-        gross_amount_paise: type === "pro_subscription" ? 99900 : 9900,
-        status: "paid",
-        metadata: {},
-      };
-      memRevenueTransactions.set(fallbackTxId, txn);
+      res.status(404).json({ error: "Transaction record not found." });
+      return;
     }
 
-    txn.status = "paid";
-    txn.razorpay_payment_id = `UTR_${cleanUtr}`;
-    txn.metadata = {
-      ...(txn.metadata || {}),
-      utrNumber: cleanUtr,
-      verifiedAt: new Date().toISOString(),
+    if (txn.user_id !== req.user!.userId && !isAdminIdentity(req.user)) {
+      res.status(403).json({ error: "Forbidden — transaction belongs to another user." });
+      return;
+    }
+
+    if (txn.status === "paid") {
+      res.status(200).json({
+        success: true,
+        transactionId: txn.id,
+        status: "paid",
+        message: "Transaction is already confirmed paid.",
+      });
+      return;
+    }
+
+    const updatedMeta = {
+      ...((txn.metadata as Record<string, any>) || {}),
+      submittedUtrNumber: cleanUtr,
+      utrSubmittedAt: new Date().toISOString(),
       method: "direct_upi_qr",
-      unlocked: true,
+      awaitingManualReconciliation: true,
     };
 
-    // Apply state transitions
-    if (txn.type === "lead_unlock") {
-      const reqId = requirementId || txn.requirement_id;
-      if (reqId) {
-        memRequirements.set(reqId, {
-          ...(memRequirements.get(reqId) || {}),
-          unlocked: true,
-        });
-      }
-    } else if (txn.type === "pro_subscription") {
-      memUsers.set(txn.user_id, {
-        subscription_tier: "pro",
-        digilocker_verified: true,
-        pro_expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-      });
-    }
+    await db
+      .update(revenue_transactions)
+      .set({
+        status: "pending_manual_verification",
+        metadata: updatedMeta,
+        updated_at: new Date(),
+      })
+      .where(eq(revenue_transactions.id, txn.id));
 
-    res.status(200).json({
+    res.status(202).json({
       success: true,
-      message: "UTR payment verified! Instant lead and tender access granted.",
+      message:
+        "UTR reference submitted and queued for manual bank reconciliation. Paid access will be activated only after bank statement verification.",
       transactionId: txn.id,
       utrNumber: cleanUtr,
-      status: "paid",
+      status: "pending_manual_verification",
     });
   } catch (error: any) {
-    console.error("Error verifying UTR:", error);
-    res.status(500).json({ error: error?.message || "Failed to verify UTR" });
+    console.error("Error recording UTR submission:", error);
+    res.status(500).json({ error: "Failed to record UTR submission" });
   }
 }
 
@@ -653,11 +643,8 @@ async function handleGetLeadUnlocked(req: Request, res: Response): Promise<void>
     }
 
     const userId = req.user?.userId;
-
-    // Check if tender is a verified public procurement notice (CPPP, GeM, or RSS)
     const activeTender = selfDrivingTendersMap.get(requirementId);
 
-    // Fetch requirement and associated buyer
     let reqRecord: any = null;
     let buyer: any = null;
 
@@ -682,7 +669,7 @@ async function handleGetLeadUnlocked(req: Request, res: Response): Promise<void>
       activeTender?.issuingAuthority ||
       activeTender?.buyerName ||
       reqRecord?.custom_data?.issuingAuthority ||
-      "Central Public Procurement Agency";
+      null;
     const emdAmountInr =
       activeTender?.emdAmountInr ||
       reqRecord?.custom_data?.emdAmountInr ||
@@ -690,23 +677,10 @@ async function handleGetLeadUnlocked(req: Request, res: Response): Promise<void>
     const boqSummary =
       activeTender?.boqSummary ||
       reqRecord?.custom_data?.boqSummary ||
-      "Standard Schedule of Quantities (SOQ) & itemized technical requirements.";
+      null;
 
-    // Fallback buyer info
-    if (!buyer) {
-      buyer = {
-        name: isRealVerifiedTender ? issuingAuthority : "Aditi Rao (Tata Digital)",
-        phone: "+919876543211",
-        email: isRealVerifiedTender ? "procurement@eprocure.gov.in" : "aditi.rao@tatadigital.mock",
-        id: reqRecord?.buyer_id || "00000000-0000-0000-0000-000000000002",
-      };
-    }
-
-    // Check if lead is marked unlocked in memory
-    const isMemoryUnlocked = memRequirements.get(requirementId)?.unlocked === true;
-
-    // Check if current user is owner
-    if (userId && buyer && buyer.id === userId) {
+    // Owner or Admin gets access to real persisted buyer contact
+    if (userId && buyer && (buyer.id === userId || isAdminIdentity(req.user))) {
       res.status(200).json({
         unlocked: true,
         isRealVerifiedTender,
@@ -715,17 +689,17 @@ async function handleGetLeadUnlocked(req: Request, res: Response): Promise<void>
         emdAmountInr,
         boqSummary,
         buyerContact: {
-          phone: buyer.phone || "+919876543210",
-          email: buyer.email,
+          phone: buyer.phone || null,
+          email: buyer.email || null,
           name: buyer.name,
         },
       });
       return;
     }
 
-    // Check active paid transactions
-    let isUnlocked = isMemoryUnlocked;
-    if (userId && !isUnlocked) {
+    // Check strictly user-scoped persisted paid lead_unlock transaction in DB
+    let isUnlocked = false;
+    if (userId) {
       try {
         const [paidTxn] = await db
           .select()
@@ -743,20 +717,6 @@ async function handleGetLeadUnlocked(req: Request, res: Response): Promise<void>
           isUnlocked = true;
         }
       } catch {}
-
-      if (!isUnlocked) {
-        for (const txn of memRevenueTransactions.values()) {
-          if (
-            txn.requirement_id === requirementId &&
-            txn.user_id === userId &&
-            txn.type === "lead_unlock" &&
-            txn.status === "paid"
-          ) {
-            isUnlocked = true;
-            break;
-          }
-        }
-      }
     }
 
     if (isUnlocked) {
@@ -767,16 +727,17 @@ async function handleGetLeadUnlocked(req: Request, res: Response): Promise<void>
         issuingAuthority,
         emdAmountInr,
         boqSummary,
-        buyerContact: {
-          phone: buyer.phone || "+919876543210",
-          email: buyer.email,
-          name: buyer.name,
-        },
+        buyerContact: buyer
+          ? {
+              phone: buyer.phone || null,
+              email: buyer.email || null,
+              name: buyer.name,
+            }
+          : null,
       });
       return;
     }
 
-    // Locked state, still expose public verification flag so UI can highlight real tender status
     res.status(200).json({
       unlocked: false,
       isRealVerifiedTender,
@@ -784,17 +745,17 @@ async function handleGetLeadUnlocked(req: Request, res: Response): Promise<void>
     });
   } catch (error: any) {
     console.error("Error checking lead unlock status:", error);
-    res.status(500).json({ error: error?.message || "Failed to check lead unlock status" });
+    res.status(500).json({ error: "Failed to check lead unlock status" });
   }
 }
 
 // Support routes mounted either under /payments or directly
 router.get(["/upi-config", "/payments/upi-config"], handleGetUpiConfig);
-router.post(["/generate-upi-qr", "/payments/generate-upi-qr"], optionalAuth, handleGenerateUpiQr);
-router.post(["/verify-utr", "/payments/verify-utr"], optionalAuth, handleVerifyUtr);
+router.post(["/generate-upi-qr", "/payments/generate-upi-qr"], requireAuth, handleGenerateUpiQr);
+router.post(["/verify-utr", "/payments/verify-utr"], requireAuth, handleVerifyUtr);
 
-router.post(["/create-order", "/payments/create-order"], optionalAuth, handleCreateOrder);
-router.post(["/verify-checkout", "/payments/verify-checkout"], optionalAuth, handleVerifyCheckout);
+router.post(["/create-order", "/payments/create-order"], requireAuth, handleCreateOrder);
+router.post(["/verify-checkout", "/payments/verify-checkout"], requireAuth, handleVerifyCheckout);
 router.post(["/verify-webhook", "/payments/verify-webhook"], handleVerifyWebhook);
 router.get(["/lead-unlocked/:requirementId", "/payments/lead-unlocked/:requirementId"], optionalAuth, handleGetLeadUnlocked);
 

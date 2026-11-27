@@ -43,17 +43,26 @@ import { calculateEscrowBreakdown, validateGSTIN } from "@/lib/gstin-tds";
 import { RazorpayCheckoutModal } from "@/components/razorpay-checkout-modal";
 import { ContractFeedback } from "@/components/contract-feedback";
 import { AuctionBidTrendChart } from "@/components/auction-bid-trend-chart";
+import { BidComparisonBarChart } from "@/components/bid-comparison-bar-chart";
+import { BoqComparativeMatrix } from "@/components/boq-comparative-matrix";
+import { MilestoneProofChecklist } from "@/components/milestone-proof-checklist";
 import { RequirementSubscribeButton } from "@/components/requirement-subscribe-button";
 import { RequirementActivityLog } from "@/components/requirement-activity-log";
+import { RfqShareKit } from "@/components/rfq-share-kit";
+import { AiBidComparisonPanel } from "@/components/ai-bid-comparison-panel";
+import { AnalyzeTenderDocumentCopilot } from "@/components/analyze-tender-document-copilot";
 import { useSavedRequirements } from "@/hooks/use-saved-requirements";
+import { extractAuctionRules } from "@/lib/auction-integrity";
 import {
   AlertCircle,
   Bookmark,
   BookmarkCheck,
+  Calculator,
   Check,
   CheckCircle2,
   Clock,
   ExternalLink,
+  EyeOff,
   FileText,
   Flame,
   Gavel,
@@ -65,6 +74,7 @@ import {
   Scale,
   Share2,
   Shield,
+  ShieldCheck,
   Smartphone,
   Sparkles,
   Star,
@@ -414,10 +424,13 @@ export default function RequirementDetail() {
           description: "We have highlighted the AI recommended bid on your bid board.",
         });
       } else {
+        const errBody = await response.json().catch(() => null);
         toast({
           title: "Smart Match Failed",
-          description: "Could not evaluate bids using the AI recommendation engine.",
-          variant: "destructive"
+          description:
+            (errBody && typeof errBody.error === "string" && errBody.error) ||
+            "Could not evaluate bids using the AI recommendation engine.",
+          variant: "destructive",
         });
       }
     } catch (err) {
@@ -575,7 +588,12 @@ export default function RequirementDetail() {
     <Layout>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(schemaJsonLd) }}
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(schemaJsonLd)
+            .replace(/</g, "\\u003c")
+            .replace(/>/g, "\\u003e")
+            .replace(/&/g, "\\u0026"),
+        }}
       />
       <div className="max-w-3xl mx-auto space-y-4">
         {/* Header Card */}
@@ -742,6 +760,60 @@ export default function RequirementDetail() {
               </div>
             )}
 
+            {/* Auction Integrity Rules Strip */}
+            {(() => {
+              const rules = extractAuctionRules(req.customData);
+              const hasActiveRule =
+                rules.minBidDecrementInr > 0 ||
+                rules.minBidDecrementPercent > 0 ||
+                rules.autoExtendWindowSeconds > 0 ||
+                rules.sealedLiveIdentities;
+              if (!hasActiveRule) return null;
+              return (
+                <div
+                  className="mt-3 p-2.5 rounded-lg border border-primary/20 bg-primary/5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs"
+                  data-testid="auction-integrity-rules-strip"
+                >
+                  <span className="font-semibold text-foreground inline-flex items-center gap-1">
+                    <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                    Auction Rules:
+                  </span>
+                  {(rules.minBidDecrementInr > 0 || rules.minBidDecrementPercent > 0) && (
+                    <span className="text-muted-foreground">
+                      Min Drop:{" "}
+                      <strong className="text-foreground tabular-nums">
+                        {[
+                          rules.minBidDecrementInr > 0 ? `₹${rules.minBidDecrementInr.toLocaleString("en-IN")}` : "",
+                          rules.minBidDecrementPercent > 0 ? `${rules.minBidDecrementPercent}%` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" / ")}
+                      </strong>
+                    </span>
+                  )}
+                  {rules.autoExtendWindowSeconds > 0 && (
+                    <span className="text-muted-foreground inline-flex items-center gap-1">
+                      <Clock className="h-3 w-3 text-primary" />
+                      Anti-Snipe: +{Math.round(rules.autoExtendBySeconds / 60)}m in final{" "}
+                      {Math.round(rules.autoExtendWindowSeconds / 60)}m
+                      {rules.maxAutoExtensions > 0 && (
+                        <span className="tabular-nums">
+                          {" "}
+                          ({rules.autoExtensionsUsed ?? 0}/{rules.maxAutoExtensions} used)
+                        </span>
+                      )}
+                    </span>
+                  )}
+                  {rules.sealedLiveIdentities && (
+                    <span className="text-muted-foreground inline-flex items-center gap-1">
+                      <EyeOff className="h-3 w-3 text-primary" />
+                      {isAuctionOpen ? "Live Identities Sealed" : "Sealed Identities Revealed"}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
+
             {canBid && (
               <Button
                 className="w-full mt-3 font-semibold"
@@ -882,8 +954,8 @@ export default function RequirementDetail() {
                   onClick={() => setShowLockL1Modal(true)}
                   data-testid="button-fund-escrow-l1"
                 >
-                  <Lock className="h-4 w-4" />
-                  Lock L1 &amp; Fund Escrow
+                  <Shield className="h-4 w-4" />
+                  Review L1 Settlement &amp; Tax Rules
                 </Button>
               </div>
             )}
@@ -937,7 +1009,7 @@ export default function RequirementDetail() {
               </Button>
             )}
 
-            {/* Payment button */}
+            {/* Payment workflow button */}
             {(isOwner || isProvider) && ["accepted", "in_progress", "completed"].includes(req.status) && (
               <Button
                 variant={req.status === "in_progress" || req.status === "completed" ? "outline" : "default"}
@@ -946,7 +1018,9 @@ export default function RequirementDetail() {
                 data-testid="button-payment"
               >
                 <IndianRupee className="h-4 w-4 mr-1.5" />
-                {req.status === "in_progress" || req.status === "completed" ? "View Escrow & Work Proofs" : "Initiate UPI Escrow Payment"}
+                {req.status === "in_progress" || req.status === "completed"
+                  ? "View Payment Status & Work Proofs"
+                  : "Open Milestone Payment Workflow"}
               </Button>
             )}
 
@@ -994,10 +1068,22 @@ export default function RequirementDetail() {
                   </>
                 )}
               </Button>
+              <RfqShareKit
+                requirementId={req.id}
+                title={req.title}
+                city={req.city}
+                categoryName={req.categoryName}
+                maxBudgetInr={req.maxBudget}
+                deadlineIso={req.auctionEndsAt}
+                refCode={user ? `OB${user.id.substring(0, 8).toUpperCase()}` : undefined}
+                triggerLabel="Share RFQ Kit"
+                triggerVariant="outline"
+                triggerSize="default"
+              />
               <Button
                 type="button"
                 variant="outline"
-                className="sm:w-32 shrink-0 font-semibold"
+                className="sm:w-28 shrink-0 font-semibold"
                 onClick={handleShareAuction}
                 data-testid="button-share-auction"
               >
@@ -1009,7 +1095,7 @@ export default function RequirementDetail() {
                 ) : (
                   <>
                     <Share2 className="h-4 w-4 mr-1.5" />
-                    Share
+                    Copy Link
                   </>
                 )}
               </Button>
@@ -1147,6 +1233,57 @@ export default function RequirementDetail() {
           winningBidId={req.winningBidId}
         />
 
+        {/* Analyze Tender Document Copilot (Scope of Work, Contract Risks & Missing Clauses) */}
+        <AnalyzeTenderDocumentCopilot
+          requirementId={req.id}
+          isAuthenticated={Boolean(user)}
+        />
+
+        {/* User Bid vs. Average & Lowest Bid Bar Chart */}
+        <BidComparisonBarChart
+          bids={req.bids}
+          currentUserId={user?.id ?? null}
+          maxBudget={req.maxBudget}
+          isTwoEnvelope={isTwoEnvelope}
+          isOwner={isOwner}
+          canBid={canBid}
+          onPlaceBid={() => setLocation(`/bid/new/${id}`)}
+        />
+
+        {/* Buyer AI Bid Comparison & Risk Brief */}
+        {(isOwner || (user?.role as string | undefined) === "admin") && req.bids.length > 0 && (
+          <AiBidComparisonPanel
+            requirementId={req.id}
+            bidCount={req.bids.length}
+          />
+        )}
+
+        {/* Structured BOQ Comparative Statement (CS) Matrix */}
+        <BoqComparativeMatrix
+          requirementTitle={req.title}
+          customData={req.customData}
+          bids={req.bids}
+          isTwoEnvelope={isTwoEnvelope}
+          isOwner={isOwner}
+        />
+
+        {/* Milestone Proof & Buyer Sign-Off Checklist */}
+        {(() => {
+          const acceptedBid = req.bids.find(
+            (b) => b.id === req.winningBidId || b.status === "accepted"
+          );
+          return (
+            <MilestoneProofChecklist
+              requirementId={req.id}
+              customData={req.customData}
+              contractAmountInr={acceptedBid?.bidAmount ?? req.maxBudget}
+              isOwner={isOwner}
+              isAwardedProvider={Boolean(user && acceptedBid && acceptedBid.providerId === user.id)}
+              hasAwardedBid={Boolean(req.winningBidId || acceptedBid)}
+            />
+          );
+        })()}
+
         {/* Bids */}
         <Card>
           <CardHeader className="pb-3">
@@ -1192,9 +1329,16 @@ export default function RequirementDetail() {
                       </div>
                       <div>
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <Link href={`/profile/${bid.providerId}`} className="font-semibold text-sm hover:text-primary hover:underline">
-                            {bid.providerName}
-                          </Link>
+                          {bid.providerId && !(bid as { isIdentityMasked?: boolean }).isIdentityMasked ? (
+                            <Link href={`/profile/${bid.providerId}`} className="font-semibold text-sm hover:text-primary hover:underline">
+                              {bid.providerName}
+                            </Link>
+                          ) : (
+                            <span className="font-semibold text-sm inline-flex items-center gap-1 text-foreground">
+                              <EyeOff className="h-3 w-3 text-muted-foreground" />
+                              {bid.providerName}
+                            </span>
+                          )}
                           {bid.providerIsVerified && <Shield className="h-3.5 w-3.5 text-primary" />}
                           {smartMatchData?.recommendedBidId === bid.id && (
                             <Badge className="text-[10px] bg-violet-600 text-white px-1.5 py-0 flex items-center gap-0.5">
@@ -1220,10 +1364,16 @@ export default function RequirementDetail() {
                           {"isBackhaul" in bid && bid.isBackhaul && (
                             <Badge className="text-[10px] px-1.5 py-0 bg-teal-500 text-white">Cancellation Slot</Badge>
                           )}
-                          <span className="text-[10px] text-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-1.5 py-0.5 rounded-full inline-flex items-center gap-1 font-medium" title="DigiLocker Identity & GST Verified">
-                            <Shield className="h-2.5 w-2.5 text-emerald-600" />
-                            DigiLocker Verified
-                          </span>
+                          {bid.providerIsVerified ? (
+                            <span className="text-[10px] text-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-1.5 py-0.5 rounded-full inline-flex items-center gap-1 font-medium" title="Account marked verified">
+                              <Shield className="h-2.5 w-2.5 text-emerald-600" />
+                              Verified Provider
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-muted-foreground bg-muted/60 border border-border px-1.5 py-0.5 rounded-full inline-flex items-center gap-1 font-medium" title="Identity and KYC verification not yet confirmed">
+                              Verification Pending
+                            </span>
+                          )}
                           {"crewSizeOffered" in bid && bid.crewSizeOffered && (bid.crewSizeOffered as number) > 1 && (
                             <span className="text-[10px] text-muted-foreground flex items-center gap-0.5">
                               <Users className="h-3 w-3" />{bid.crewSizeOffered as number} workers
@@ -1348,7 +1498,7 @@ export default function RequirementDetail() {
                         data-testid={`button-fund-escrow-${bid.id}`}
                       >
                         <Shield className="h-3.5 w-3.5 mr-1.5" />
-                        Fund Escrow
+                        Milestone Payment
                       </Button>
                     </div>
                   )}
@@ -1396,7 +1546,7 @@ export default function RequirementDetail() {
                             onClick={() => setLocation(`/payment/${id}`)}
                           >
                             <IndianRupee className="h-3 w-3" />
-                            Pay via Escrow
+                            Milestone Payment Workflow
                           </button>
                         )}
                       </div>
@@ -1463,20 +1613,20 @@ export default function RequirementDetail() {
         </DialogContent>
       </Dialog>
 
-      {/* Buyer Escrow & PO Modal: Lock L1 & Fund Escrow */}
+      {/* Buyer L1 Award & Settlement Workflow Modal */}
       <Dialog open={showLockL1Modal} onOpenChange={setShowLockL1Modal}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base font-bold">
               <Shield className="h-5 w-5 text-emerald-600" />
-              Lock L1 Tender &amp; Fund Escrow
+              Review L1 Settlement &amp; Tax Workflow
             </DialogTitle>
           </DialogHeader>
 
           {l1Bid && (
             <div className="space-y-4 text-xs sm:text-sm">
               <p className="text-muted-foreground text-xs">
-                Statutory procurement award under CPWD / GeM L1 guidelines and Income Tax Act 1961 (Section 194C).
+                Indicative settlement summary (NEEDS PROFESSIONAL REVIEW by a qualified CA before GST/TDS filing or funds-flow activation).
               </p>
 
               {/* L1 Contractor & GSTIN verification status */}
@@ -1496,14 +1646,14 @@ export default function RequirementDetail() {
                     <div className="text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1.5 flex-wrap">
                       <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
                       <span>
-                        ✓ Valid GSTIN: <strong>{contractorGstin}</strong> • {gstinValidation.stateName} • {gstinValidation.entityType} ({gstinValidation.tdsRate * 100}% TDS)
+                        Format Valid GSTIN: <strong>{contractorGstin}</strong> • {gstinValidation.stateName} • {gstinValidation.entityType} ({gstinValidation.tdsRate * 100}% indicative TDS)
                       </span>
                     </div>
                   ) : (
                     <div className="text-amber-700 dark:text-amber-400 font-medium flex items-center gap-1.5 flex-wrap">
                       <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
                       <span>
-                        GSTIN / PAN: <strong>{contractorGstin || "Unregistered Contractor"}</strong> • Standard Sec 194C TDS (2%)
+                        GSTIN / PAN: <strong>{contractorGstin || "Not Provided"}</strong> • Indicative Sec 194C rate (2%)
                       </span>
                     </div>
                   )}
@@ -1512,36 +1662,50 @@ export default function RequirementDetail() {
 
               {/* Itemized Financial Breakdown */}
               <div className="p-3.5 rounded-xl border border-border bg-background space-y-2.5">
-                <div className="font-bold text-xs uppercase tracking-wider text-muted-foreground">
-                  Itemized Financial Settlement (Section 194C &amp; Rule 46)
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-bold text-xs uppercase tracking-wider text-muted-foreground">
+                    Indicative Settlement Breakdown
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowLockL1Modal(false);
+                      setLocation("/compliance");
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline"
+                    data-testid="link-tax-calculator-from-l1"
+                  >
+                    <Calculator className="h-3 w-3" />
+                    State &amp; Central Tax Calculator
+                  </button>
                 </div>
 
                 <div className="space-y-1.5 text-xs">
                   <div className="flex justify-between text-muted-foreground">
                     <span>Gross Contract Value:</span>
-                    <span className="font-bold text-foreground">
+                    <span className="font-bold text-foreground tabular-nums">
                       ₹{l1Breakdown.grossAmountInr.toLocaleString("en-IN")}
                     </span>
                   </div>
 
                   <div className="flex justify-between text-muted-foreground">
-                    <span>OmniBid Escrow Fee (2% Platform Retainer):</span>
-                    <span className="font-semibold text-foreground">
+                    <span>Platform Service Fee (2% Indicative):</span>
+                    <span className="font-semibold text-foreground tabular-nums">
                       ₹{l1Breakdown.platformFeeInr.toLocaleString("en-IN")}
                     </span>
                   </div>
 
                   <div className="flex justify-between text-muted-foreground">
                     <span>
-                      Section 194C TDS Deduction {l1Breakdown.tdsRate > 0 ? `(${l1Breakdown.tdsRate * 100}%)` : "(Exempt under ₹30,000 threshold)"}:
+                      Section 194C TDS Estimate {l1Breakdown.tdsRate > 0 ? `(${l1Breakdown.tdsRate * 100}%)` : "(Below ₹30,000 single-payment threshold)"}:
                     </span>
-                    <span className="font-semibold text-amber-600 dark:text-amber-400">
+                    <span className="font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
                       -₹{l1Breakdown.tdsInr.toLocaleString("en-IN")}
                     </span>
                   </div>
 
-                  <div className="border-t border-border pt-2 flex justify-between font-bold text-sm text-emerald-600 dark:text-emerald-400">
-                    <span>Net Contractor Disbursement:</span>
+                  <div className="border-t border-border pt-2 flex justify-between font-bold text-sm text-emerald-600 dark:text-emerald-400 tabular-nums">
+                    <span>Indicative Net Disbursement:</span>
                     <span>₹{l1Breakdown.netSettlementInr.toLocaleString("en-IN")}</span>
                   </div>
                 </div>
@@ -1558,7 +1722,7 @@ export default function RequirementDetail() {
               data-testid="button-download-po-modal"
             >
               <FileText className="h-4 w-4" />
-              Download Official PO &amp; TDS Certificate
+              Download Draft PO Summary
             </Button>
 
             <Button
@@ -1579,7 +1743,7 @@ export default function RequirementDetail() {
               data-testid="button-fund-razorpay-modal"
             >
               <Shield className="h-4 w-4" />
-              Fund via Razorpay UPI / Escrow
+              Continue to Payment Workflow
             </Button>
           </DialogFooter>
         </DialogContent>

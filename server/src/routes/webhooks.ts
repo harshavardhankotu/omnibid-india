@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { eq, and } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import {
   db, usersTable, requirementsTable, bidsTable,
   categoriesTable, complianceVaultTable, providerSubscriptionsTable,
@@ -7,21 +7,47 @@ import {
 } from "@omnibid/db";
 import { z } from "zod";
 import { notifyUser } from "../lib/notifications";
-import crypto from "crypto";
+import {
+  isConfiguredSecret,
+  verifyHmacSha256TimingSafe,
+  verifySharedSecretTimingSafe,
+} from "../lib/security.js";
 
 const router: IRouter = Router();
 
 const WhatsappWebhookBody = z.object({
-  from: z.string().min(5),
-  text: z.string().min(1),
+  from: z.string().min(5).max(32),
+  text: z.string().min(1).max(2000),
 });
 
 /**
  * POST /api/webhooks/whatsapp
- * Parses a simple text message from WhatsApp and records a bid for a provider.
- * Format: "BID <requirementId> <amount> <pitch...>"
+ * Authenticates incoming WhatsApp webhook via HMAC-SHA256 (x-hub-signature-256) or shared secret
+ * before recording a bid for a provider.
  */
 router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
+  const whatsappSecret = process.env.WHATSAPP_WEBHOOK_SECRET;
+  if (!isConfiguredSecret(whatsappSecret)) {
+    res.status(503).json({ error: "WhatsApp webhook authentication secret is not configured" });
+    return;
+  }
+
+  const hubSignature = req.headers["x-hub-signature-256"] as string | undefined;
+  const headerSecret = req.headers["x-webhook-secret"] as string | undefined;
+  const rawBody = (req as any).rawBody;
+
+  const isHmacValid = rawBody && hubSignature
+    ? verifyHmacSha256TimingSafe(rawBody, hubSignature, whatsappSecret)
+    : false;
+  const isSharedSecretValid = headerSecret
+    ? verifySharedSecretTimingSafe(headerSecret, whatsappSecret)
+    : false;
+
+  if (!isHmacValid && !isSharedSecretValid) {
+    res.status(401).json({ error: "Invalid WhatsApp webhook signature" });
+    return;
+  }
+
   const parsed = WhatsappWebhookBody.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.message });
@@ -29,11 +55,8 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
   }
 
   const { from, text } = parsed.data;
-
-  // Normalize phone number (e.g. remove +91 prefix)
   const normalizedPhone = from.replace(/^\+91/, "").replace(/\s+/g, "");
 
-  // 1. Look up provider by phone number
   const [provider] = await db
     .select()
     .from(usersTable)
@@ -55,8 +78,6 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
     return;
   }
 
-  // 2. Parse text bidding message
-  // Match pattern: BID <requirementId> <amount> <pitch>
   const match = text.match(/^BID\s+([a-f0-9\-]{36})\s+(\d+(?:\.\d+)?)\s+(.+)$/i);
   if (!match) {
     res.status(400).json({
@@ -70,7 +91,6 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
   const bidAmount = Number(match[2]);
   const message = match[3];
 
-  // 3. Look up requirement
   const [requirement] = await db
     .select()
     .from(requirementsTable)
@@ -84,7 +104,6 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
     return;
   }
 
-  // 4. Verify Compliance Vault
   const [vault] = await db
     .select()
     .from(complianceVaultTable)
@@ -98,7 +117,6 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
     return;
   }
 
-  // 5. Enforce minBidFloor
   const [category] = await db
     .select()
     .from(categoriesTable)
@@ -112,7 +130,6 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
     return;
   }
 
-  // 6. Check subscription bids remaining
   const [sub] = await db
     .select()
     .from(providerSubscriptionsTable)
@@ -126,7 +143,6 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
     return;
   }
 
-  // 7. Insert bid
   const [bid] = await db.insert(bidsTable).values({
     requirementId,
     providerId: provider.id,
@@ -146,7 +162,6 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
       .where(eq(providerSubscriptionsTable.id, sub.id));
   }
 
-  // Notify buyer of WhatsApp bid
   await notifyUser(
     requirement.buyerId,
     "new_bid",
@@ -162,29 +177,28 @@ router.post("/webhooks/whatsapp", async (req, res): Promise<void> => {
 
 /**
  * POST /api/webhooks/razorpay
- * Verifies Razorpay signature and updates the escrow/payment status to "held" asynchronously.
+ * Verifies Razorpay signature (constant-time, fail-closed) and updates payment status to "held".
  */
 router.post("/webhooks/razorpay", async (req, res): Promise<void> => {
-  const signature = req.headers["x-razorpay-signature"] as string;
+  const signature = req.headers["x-razorpay-signature"] as string | undefined;
   if (!signature) {
     res.status(400).json({ error: "Missing x-razorpay-signature header" });
     return;
   }
 
-  const secret = process.env.RAZORPAY_WEBHOOK_SECRET || "";
+  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  if (!isConfiguredSecret(secret)) {
+    res.status(503).json({ error: "Razorpay webhook secret is not configured" });
+    return;
+  }
 
-  // Verify HMAC-SHA256 signature
   const rawBody = (req as any).rawBody;
-  const bodyString = rawBody ? rawBody.toString("utf-8") : JSON.stringify(req.body);
+  if (!rawBody) {
+    res.status(400).json({ error: "Raw request body unavailable for signature verification" });
+    return;
+  }
 
-  const expectedSignature = crypto
-    .createHmac("sha256", secret)
-    .update(bodyString)
-    .digest("hex");
-
-  const isMock = !secret || secret === "mock_secret";
-  const isSignatureValid = expectedSignature === signature || (isMock && signature === "mock_signature");
-
+  const isSignatureValid = verifyHmacSha256TimingSafe(rawBody, signature, secret);
   if (!isSignatureValid) {
     res.status(400).json({ error: "Invalid webhook signature" });
     return;
@@ -199,41 +213,45 @@ router.post("/webhooks/razorpay", async (req, res): Promise<void> => {
 
   let razorpayOrderId: string | undefined;
   let razorpayPaymentId: string | undefined;
-  let requirementId: string | undefined;
+  let reportedAmountPaise = 0;
+  let reportedCurrency = "";
 
   if (event === "payment.captured") {
     const paymentEntity = payload?.payment?.entity;
     razorpayPaymentId = paymentEntity?.id;
     razorpayOrderId = paymentEntity?.order_id;
-    requirementId = paymentEntity?.notes?.requirementId;
+    reportedAmountPaise = Number(paymentEntity?.amount ?? 0);
+    reportedCurrency = String(paymentEntity?.currency ?? "").toUpperCase();
   } else if (event === "order.paid") {
     const orderEntity = payload?.order?.entity;
+    const paymentEntity = payload?.payment?.entity;
     razorpayOrderId = orderEntity?.id;
-    requirementId = orderEntity?.notes?.requirementId;
+    razorpayPaymentId = paymentEntity?.id;
+    reportedAmountPaise = Number(paymentEntity?.amount ?? orderEntity?.amount_paid ?? 0);
+    reportedCurrency = String(paymentEntity?.currency ?? orderEntity?.currency ?? "").toUpperCase();
   }
 
-  // Look up payment record in DB
-  let paymentRecord;
-  if (razorpayOrderId) {
-    const [pmt] = await db
-      .select()
-      .from(paymentsTable)
-      .where(eq(paymentsTable.upiTransactionId, razorpayOrderId));
-    paymentRecord = pmt;
+  if (!razorpayOrderId || !razorpayPaymentId) {
+    res.status(400).json({ error: "Missing authoritative order or payment ID in webhook payload" });
+    return;
   }
-  if (!paymentRecord && razorpayPaymentId) {
-    const [pmt] = await db
+
+  if (reportedCurrency !== "INR") {
+    res.status(400).json({ error: "Unsupported payment currency" });
+    return;
+  }
+
+  let [paymentRecord] = await db
+    .select()
+    .from(paymentsTable)
+    .where(eq(paymentsTable.upiTransactionId, razorpayOrderId));
+
+  if (!paymentRecord) {
+    const [byPaymentId] = await db
       .select()
       .from(paymentsTable)
       .where(eq(paymentsTable.upiTransactionId, razorpayPaymentId));
-    paymentRecord = pmt;
-  }
-  if (!paymentRecord && requirementId) {
-    const [pmt] = await db
-      .select()
-      .from(paymentsTable)
-      .where(eq(paymentsTable.requirementId, requirementId));
-    paymentRecord = pmt;
+    paymentRecord = byPaymentId;
   }
 
   if (!paymentRecord) {
@@ -241,7 +259,6 @@ router.post("/webhooks/razorpay", async (req, res): Promise<void> => {
     return;
   }
 
-  // Idempotency check: If the escrow status is already 'held' (or beyond, e.g. released), return success directly
   if (paymentRecord.escrowStatus !== "pending") {
     res.json({
       success: true,
@@ -251,23 +268,26 @@ router.post("/webhooks/razorpay", async (req, res): Promise<void> => {
     return;
   }
 
-  const targetPaymentId = razorpayPaymentId || `pay_mock_${Date.now().toString(36)}`;
+  const expectedPayablePaise = Math.round(
+    (Number(paymentRecord.totalAmount) + Number(paymentRecord.platformFeeAmount)) * 100
+  );
+  if (reportedAmountPaise !== expectedPayablePaise) {
+    res.status(400).json({ error: "Webhook payment amount does not match persisted order total" });
+    return;
+  }
 
-  // Wrap in a database transaction to ensure atomicity
   try {
     await db.transaction(async (tx) => {
-      // 1. Update payment status to 'held' and capture payment ID
       await tx
         .update(paymentsTable)
         .set({
           escrowStatus: "held",
-          upiTransactionId: targetPaymentId,
+          upiTransactionId: razorpayPaymentId,
           advanceReleased: paymentRecord.mobilizationAdvancePct > 0,
           updatedAt: new Date(),
         })
         .where(eq(paymentsTable.id, paymentRecord.id));
 
-      // 2. Update requirement status to 'in_progress'
       await tx
         .update(requirementsTable)
         .set({ status: "in_progress" })

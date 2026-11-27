@@ -1,18 +1,31 @@
 import { Router, type IRouter } from "express";
-import { eq, and } from "drizzle-orm";
+import { eq, and, or } from "drizzle-orm";
 import { db, paymentsTable, workProofsTable, requirementsTable, bidsTable, usersTable } from "@omnibid/db";
-import { requireAuth, optionalAuth } from "../middlewares/auth";
+import { requireAuth } from "../middlewares/auth";
 import { z } from "zod";
 import { recalculateOmniScore } from "../lib/credit";
 import Razorpay from "razorpay";
-import crypto from "crypto";
+import {
+  isAdminIdentity,
+  isConfiguredSecret,
+  isSafeHttpUrl,
+  verifyHmacSha256TimingSafe,
+} from "../lib/security.js";
 
 const router: IRouter = Router();
 
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID || "rzp_test_mockkey",
-  key_secret: process.env.RAZORPAY_KEY_SECRET || "rzp_test_mocksecret",
-});
+function getRazorpayClient(): { client: Razorpay; keyId: string; keySecret: string } | null {
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!isConfiguredSecret(keyId) || !isConfiguredSecret(keySecret)) {
+    return null;
+  }
+  return {
+    client: new Razorpay({ key_id: keyId, key_secret: keySecret }),
+    keyId,
+    keySecret,
+  };
+}
 
 const CreatePaymentBody = z.object({
   bidId: z.string().uuid(),
@@ -23,23 +36,30 @@ const CreatePaymentBody = z.object({
 
 const SubmitWorkProofBody = z.object({
   milestoneNumber: z.number().min(1),
-  milestoneTitle: z.string().min(1),
-  notes: z.string().min(1),
-  proofUrl: z.string().optional(),
+  milestoneTitle: z.string().min(1).max(200),
+  notes: z.string().min(1).max(4000),
+  proofUrl: z.string().max(2048).optional(),
 });
 
 const ApproveMilestoneBody = z.object({
   workProofId: z.string().uuid(),
   approved: z.boolean(),
-  buyerNote: z.string().optional(),
+  buyerNote: z.string().max(2000).optional(),
 });
 
 function calcFees(totalAmount: number) {
+  const totalPaise = Math.round(totalAmount * 100);
   const platformFeePercent = 2.0;
-  const platformFeeAmount = Math.round(totalAmount * platformFeePercent / 100);
-  const tdsAmount = totalAmount > 30000 ? Math.round(totalAmount * 0.02) : 0;
-  const netToProvider = totalAmount - platformFeeAmount - tdsAmount;
-  return { platformFeePercent, platformFeeAmount, tdsAmount, netToProvider };
+  const platformFeePaise = Math.round((totalPaise * 200) / 10000);
+  const tdsPaise = totalPaise > 3000000 ? Math.round((totalPaise * 200) / 10000) : 0;
+  const netToProviderPaise = Math.max(0, totalPaise - platformFeePaise - tdsPaise);
+  return {
+    platformFeePercent,
+    platformFeeAmount: platformFeePaise / 100,
+    tdsAmount: tdsPaise / 100,
+    netToProvider: netToProviderPaise / 100,
+    totalPayablePaise: totalPaise + platformFeePaise,
+  };
 }
 
 function formatPayment(p: typeof paymentsTable.$inferSelect) {
@@ -65,26 +85,44 @@ function formatPayment(p: typeof paymentsTable.$inferSelect) {
   };
 }
 
-router.get("/payments/verify-receipt", optionalAuth, async (req, res): Promise<void> => {
+router.get("/payments/verify-receipt", requireAuth, async (req, res): Promise<void> => {
   const rawRef = typeof req.query.ref === "string" ? req.query.ref.trim() : "";
-  if (!rawRef) {
+  if (!rawRef || rawRef.length > 128) {
     res.status(400).json({ verified: false, error: "Receipt or transaction reference is required." });
     return;
   }
 
   const normalized = rawRef.replace(/^UTR_/, "");
-  const allPayments = await db.select().from(paymentsTable);
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawRef);
 
-  const match = allPayments.find((p) => {
-    if (p.id === rawRef || p.requirementId === rawRef) return true;
-    if (p.upiTransactionId && (p.upiTransactionId === rawRef || p.upiTransactionId === normalized)) return true;
-    // Match short 8-char requirement prefix embedded in OmniBid UPI note (OmniBid_<type>_<shortReqId>)
-    const cleanReqPrefix = p.requirementId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8);
-    return normalized.length >= 6 && cleanReqPrefix.toLowerCase() === normalized.toLowerCase();
-  });
+  const conditions = [
+    eq(paymentsTable.upiTransactionId, rawRef),
+    eq(paymentsTable.upiTransactionId, normalized),
+  ];
+  if (isUuid) {
+    conditions.push(eq(paymentsTable.id, rawRef));
+    conditions.push(eq(paymentsTable.requirementId, rawRef));
+  }
+
+  const [match] = await db
+    .select()
+    .from(paymentsTable)
+    .where(or(...conditions))
+    .limit(1);
 
   if (!match) {
-    res.status(404).json({ verified: false, error: "No matching escrow payment receipt found for this QR code." });
+    res.status(404).json({ verified: false, error: "No matching payment receipt found for this reference." });
+    return;
+  }
+
+  const callerId = req.user!.userId;
+  const isParticipant =
+    callerId === match.buyerId ||
+    callerId === match.providerId ||
+    isAdminIdentity(req.user);
+
+  if (!isParticipant) {
+    res.status(403).json({ verified: false, error: "Forbidden — you are not a party to this payment receipt." });
     return;
   }
 
@@ -100,10 +138,10 @@ router.get("/payments/verify-receipt", optionalAuth, async (req, res): Promise<v
     receipt: {
       paymentId: match.id,
       requirementId: match.requirementId,
-      requirementTitle: requirement?.title ?? "OmniBid Escrow Contract",
+      requirementTitle: requirement?.title ?? "OmniBid Contract",
       city: requirement?.city ?? null,
-      buyerName: buyer?.name ?? "Verified Buyer",
-      providerName: provider?.name ?? "Verified Provider",
+      buyerName: buyer?.name ?? "Buyer",
+      providerName: provider?.name ?? "Provider",
       totalAmount: Number(match.totalAmount),
       platformFeeAmount: Number(match.platformFeeAmount),
       tdsAmount: Number(match.tdsAmount),
@@ -129,6 +167,12 @@ router.get("/requirements/:requirementId/payment", requireAuth, async (req, res)
     .where(eq(paymentsTable.requirementId, requirementId));
 
   if (!payment) { res.status(404).json({ error: "Payment not found" }); return; }
+
+  const callerId = req.user!.userId;
+  if (callerId !== payment.buyerId && callerId !== payment.providerId && !isAdminIdentity(req.user)) {
+    res.status(403).json({ error: "Forbidden — you are not a party to this payment." });
+    return;
+  }
 
   const workProofs = await db
     .select()
@@ -165,17 +209,21 @@ router.post("/requirements/:requirementId/payment", requireAuth, async (req, res
   if (!requirement) { res.status(404).json({ error: "Requirement not found" }); return; }
   if (requirement.buyerId !== req.user!.userId) { res.status(403).json({ error: "Forbidden" }); return; }
 
+  const rzp = getRazorpayClient();
+  if (!rzp) {
+    res.status(503).json({ error: "Payment gateway is not configured. Please set Razorpay API keys." });
+    return;
+  }
+
   const [existing] = await db.select().from(paymentsTable).where(eq(paymentsTable.requirementId, requirementId));
   if (existing) {
     if (existing.escrowStatus !== "pending") {
       res.json({ payment: formatPayment(existing), workProofs: [] });
       return;
     }
-    // Re-generate order for pending payment
-    let order;
     try {
       const amountInPaise = Math.round((Number(existing.totalAmount) + Number(existing.platformFeeAmount)) * 100);
-      order = await razorpay.orders.create({
+      const order = await rzp.client.orders.create({
         amount: amountInPaise,
         currency: "INR",
         receipt: `receipt_${requirementId.substring(0, 10)}_${Date.now().toString(36)}`,
@@ -189,37 +237,36 @@ router.post("/requirements/:requirementId/payment", requireAuth, async (req, res
         .set({ upiTransactionId: order.id })
         .where(eq(paymentsTable.id, existing.id));
       existing.upiTransactionId = order.id;
-    } catch (err) {
-      order = {
-        id: existing.upiTransactionId || `order_${Date.now().toString(36)}`,
-        amount: Math.round((Number(existing.totalAmount) + Number(existing.platformFeeAmount)) * 100),
-        currency: "INR",
-      };
+
+      res.json({
+        payment: formatPayment(existing),
+        workProofs: [],
+        razorpayOrderId: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        keyId: rzp.keyId,
+      });
+    } catch {
+      res.status(502).json({ error: "Failed to initialize Razorpay order. Please retry." });
     }
-    res.json({
-      payment: formatPayment(existing),
-      workProofs: [],
-      razorpayOrderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      keyId: process.env.RAZORPAY_KEY_ID || "rzp_test_mockkey",
-    });
     return;
   }
 
-  const [bid] = await db.select().from(bidsTable).where(eq(bidsTable.id, parsed.data.bidId));
-  if (!bid) { res.status(404).json({ error: "Bid not found" }); return; }
+  const [bid] = await db
+    .select()
+    .from(bidsTable)
+    .where(and(eq(bidsTable.id, parsed.data.bidId), eq(bidsTable.requirementId, requirementId)));
+  if (!bid) { res.status(404).json({ error: "Bid not found for this requirement" }); return; }
 
   const totalAmount = Number(bid.bidAmount);
-  const { platformFeePercent, platformFeeAmount, tdsAmount, netToProvider } = calcFees(totalAmount);
+  const { platformFeePercent, platformFeeAmount, tdsAmount, netToProvider, totalPayablePaise } = calcFees(totalAmount);
   const mobPct = parsed.data.mobilizationAdvancePct ?? 0;
   const totalMilestones = parsed.data.totalMilestones ?? 1;
 
   let order;
   try {
-    const amountInPaise = Math.round((totalAmount + platformFeeAmount) * 100);
-    order = await razorpay.orders.create({
-      amount: amountInPaise,
+    order = await rzp.client.orders.create({
+      amount: totalPayablePaise,
       currency: "INR",
       receipt: `receipt_${requirementId.substring(0, 10)}_${Date.now().toString(36)}`,
       notes: {
@@ -228,12 +275,9 @@ router.post("/requirements/:requirementId/payment", requireAuth, async (req, res
         buyerId: req.user!.userId,
       },
     });
-  } catch (err) {
-    order = {
-      id: `order_${Date.now().toString(36)}`,
-      amount: Math.round((totalAmount + platformFeeAmount) * 100),
-      currency: "INR",
-    };
+  } catch {
+    res.status(502).json({ error: "Failed to create Razorpay payment order." });
+    return;
   }
 
   const [payment] = await db.insert(paymentsTable).values({
@@ -259,15 +303,14 @@ router.post("/requirements/:requirementId/payment", requireAuth, async (req, res
     razorpayOrderId: order.id,
     amount: order.amount,
     currency: order.currency,
-    keyId: process.env.RAZORPAY_KEY_ID || "rzp_test_mockkey",
+    keyId: rzp.keyId,
   });
 });
 
 const VerifySignatureBody = z.object({
-  razorpay_order_id: z.string(),
-  razorpay_payment_id: z.string(),
-  razorpay_signature: z.string(),
-  amount: z.number().optional(), // Paid amount in paise from the frontend payload
+  razorpay_order_id: z.string().min(1),
+  razorpay_payment_id: z.string().min(1),
+  razorpay_signature: z.string().min(1),
 });
 
 router.post("/requirements/:requirementId/payment/verify-signature", requireAuth, async (req, res): Promise<void> => {
@@ -278,60 +321,73 @@ router.post("/requirements/:requirementId/payment/verify-signature", requireAuth
   const parsed = VerifySignatureBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature, amount } = parsed.data;
+  const rzp = getRazorpayClient();
+  if (!rzp) {
+    res.status(503).json({ error: "Payment verification unavailable: gateway secret is not configured." });
+    return;
+  }
 
-  // Verify the signature
-  const keySecret = process.env.RAZORPAY_KEY_SECRET || "rzp_test_mocksecret";
-  const expectedSignature = crypto
-    .createHmac("sha256", keySecret)
-    .update(razorpay_order_id + "|" + razorpay_payment_id)
-    .digest("hex");
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = parsed.data;
 
-  // In sandbox, we also allow standard verification bypass if keys are mock
-  const isMock = keySecret === "rzp_test_mocksecret";
-  const isSignatureValid = expectedSignature === razorpay_signature || (isMock && razorpay_signature === "mock_signature");
+  // Constant-time cryptographic signature verification (fail-closed, zero mock bypass)
+  const isSignatureValid = verifyHmacSha256TimingSafe(
+    `${razorpay_order_id}|${razorpay_payment_id}`,
+    razorpay_signature,
+    rzp.keySecret
+  );
 
   if (!isSignatureValid) {
     res.status(400).json({ error: "Invalid payment signature verification failed." });
     return;
   }
 
-  // Find the pending payment record for this order
-  let [payment] = await db
+  // Find the pending payment record bound strictly to this requirement and buyer
+  const [payment] = await db
     .select()
     .from(paymentsTable)
-    .where(eq(paymentsTable.upiTransactionId, razorpay_order_id));
+    .where(
+      and(
+        eq(paymentsTable.requirementId, requirementId),
+        eq(paymentsTable.upiTransactionId, razorpay_order_id)
+      )
+    );
 
   if (!payment) {
-    // Idempotency check: see if the transaction has already been processed and updated to 'held'
+    // Idempotency check: see if the transaction has already been processed for this requirement
     const [alreadyProcessed] = await db
       .select()
       .from(paymentsTable)
-      .where(eq(paymentsTable.upiTransactionId, razorpay_payment_id));
+      .where(
+        and(
+          eq(paymentsTable.requirementId, requirementId),
+          eq(paymentsTable.upiTransactionId, razorpay_payment_id)
+        )
+      );
 
-    if (alreadyProcessed && alreadyProcessed.escrowStatus === "held") {
-      res.json({
-        success: true,
-        message: "Payment already processed successfully (idempotent response).",
-        payment: formatPayment(alreadyProcessed),
-      });
-      return;
+    if (alreadyProcessed) {
+      if (alreadyProcessed.buyerId !== req.user!.userId && !isAdminIdentity(req.user)) {
+        res.status(403).json({ error: "Forbidden" });
+        return;
+      }
+      if (alreadyProcessed.escrowStatus === "held") {
+        res.json({
+          success: true,
+          message: "Payment already processed successfully (idempotent response).",
+          payment: formatPayment(alreadyProcessed),
+        });
+        return;
+      }
     }
 
-    res.status(404).json({ error: "Payment record for this order not found." });
+    res.status(404).json({ error: "Payment record for this order and requirement not found." });
     return;
   }
 
-  // Price tampering prevention check
-  if (amount !== undefined) {
-    const requiredAmountInPaise = Math.round((Number(payment.totalAmount) + Number(payment.platformFeeAmount)) * 100);
-    if (amount < requiredAmountInPaise) {
-      res.status(400).json({ error: "Price tampering detected: amount paid is less than required." });
-      return;
-    }
+  if (payment.buyerId !== req.user!.userId && !isAdminIdentity(req.user)) {
+    res.status(403).json({ error: "Only the requirement buyer can verify this payment." });
+    return;
   }
 
-  // Update payment status to 'held' and capture payment ID
   const [updatedPayment] = await db
     .update(paymentsTable)
     .set({
@@ -343,7 +399,6 @@ router.post("/requirements/:requirementId/payment/verify-signature", requireAuth
     .where(eq(paymentsTable.id, payment.id))
     .returning();
 
-  // Update requirement status to 'in_progress'
   await db
     .update(requirementsTable)
     .set({ status: "in_progress" })
@@ -355,23 +410,22 @@ router.post("/requirements/:requirementId/payment/verify-signature", requireAuth
   });
 });
 
-const ReleaseFundsBody = z.object({
-  linkedAccountId: z.string().optional(),
-});
-
 router.post("/requirements/:requirementId/payment/release", requireAuth, async (req, res): Promise<void> => {
   const requirementId = Array.isArray(req.params.requirementId)
     ? req.params.requirementId[0]
     : req.params.requirementId;
 
-  const parsed = ReleaseFundsBody.safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
+  const rzp = getRazorpayClient();
+  if (!rzp) {
+    res.status(503).json({ error: "Payment gateway is not configured for disbursements." });
+    return;
+  }
 
   // 1. Validate buyer ownership
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
   if (!requirement) { res.status(404).json({ error: "Requirement not found" }); return; }
   if (requirement.buyerId !== req.user!.userId) {
-    res.status(403).json({ error: "Only the buyer can release escrow funds" });
+    res.status(403).json({ error: "Only the buyer can authorize payout release" });
     return;
   }
 
@@ -382,7 +436,7 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
   // 3. Guard against active dispute freezing
   if (payment.escrowStatus === "disputed") {
     res.status(409).json({
-      error: "Cannot release funds — escrow is currently frozen due to an active dispute.",
+      error: "Cannot release funds — payment workflow is currently frozen due to an active dispute.",
     });
     return;
   }
@@ -390,26 +444,27 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
   // 4. Guard: only release when funds are actively held
   if (payment.escrowStatus !== "held" && payment.escrowStatus !== "in_progress") {
     res.status(409).json({
-      error: `Cannot release funds — current escrow status is '${payment.escrowStatus}'. Funds must be in 'held' or 'in_progress' state.`,
+      error: `Cannot release funds — current status is '${payment.escrowStatus}'.`,
     });
     return;
   }
 
-  // 5. Look up provider's registered account if not supplied in request body
+  // 5. Derive provider's verified linked account strictly from server DB (never trust client-supplied account ID)
   const [provider] = await db.select().from(usersTable).where(eq(usersTable.id, payment.providerId));
-  const linkedAccountId = parsed.data.linkedAccountId || provider?.razorpayLinkedAccountId;
-  if (!linkedAccountId) {
-    res.status(400).json({ error: "Razorpay linked account ID is required (none provided in request body and no linked account registered for the provider)." });
+  const linkedAccountId = provider?.razorpayLinkedAccountId;
+  if (!linkedAccountId || linkedAccountId.includes("mock")) {
+    res.status(422).json({
+      error: "Provider does not have a verified Razorpay linked account registered on the platform.",
+    });
     return;
   }
 
-  // 6. Trigger Razorpay Route transfer
-  //    payment.upiTransactionId holds the razorpay_payment_id after verify-signature
+  // 6. Trigger Razorpay Route transfer (fail closed on any gateway error)
   const amountInPaise = Math.round(Number(payment.netToProvider) * 100);
   let transferId: string;
 
   try {
-    const transfer = await razorpay.payments.transfer(payment.upiTransactionId!, {
+    const transfer = await rzp.client.payments.transfer(payment.upiTransactionId!, {
       transfers: [
         {
           account: linkedAccountId,
@@ -426,36 +481,26 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
       ],
     } as any);
 
-    // Extract transfer ID from the items array returned by Razorpay Route
-    const transferItem = (transfer as any).items?.[0] ?? transfer as any;
-    transferId = transferItem.id ?? `transfer_${Date.now().toString(36)}`;
-  } catch (err: any) {
-    // Allow sandbox/test mode to pass through when Razorpay Route is not configured
-    const isSandboxError =
-      !process.env.RAZORPAY_KEY_SECRET ||
-      process.env.RAZORPAY_KEY_SECRET === "rzp_test_mocksecret" ||
-      err?.statusCode === 400;
-
-    if (isSandboxError) {
-      transferId = `sandbox_transfer_${Date.now().toString(36)}`;
-    } else {
-      res.status(502).json({
-        error: "Razorpay Route transfer failed. Funds remain in escrow.",
-        details: err?.error?.description ?? String(err),
-      });
+    const transferItem = (transfer as any).items?.[0] ?? (transfer as any);
+    if (!transferItem?.id) {
+      res.status(502).json({ error: "Payment gateway did not return a confirmed transfer reference." });
       return;
     }
+    transferId = transferItem.id;
+  } catch {
+    res.status(502).json({
+      error: "Razorpay Route transfer failed. Funds status has not been marked released.",
+    });
+    return;
   }
 
-  // 5. Atomically update DB — only after transfer succeeds
-  //    If this block fails, log the transferId for manual reconciliation
   try {
     const [updatedPayment] = await db.transaction(async (tx) => {
       const [pmt] = await tx
         .update(paymentsTable)
         .set({
           escrowStatus: "released",
-          milestonesCompleted: payment.totalMilestones, // mark all milestones done
+          milestonesCompleted: payment.totalMilestones,
           updatedAt: new Date(),
         })
         .where(and(eq(paymentsTable.id, payment.id), eq(paymentsTable.requirementId, requirementId)))
@@ -469,7 +514,6 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
       return [pmt];
     });
 
-    // Recalculate OmniCredit score for the provider asynchronously
     recalculateOmniScore(payment.providerId).catch(() => {/* non-critical */});
 
     res.json({
@@ -478,7 +522,6 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
       payment: formatPayment(updatedPayment),
     });
   } catch (dbErr) {
-    // Transfer succeeded but DB update failed — critical to log transferId
     console.error(`[CRITICAL] Razorpay transfer ${transferId} succeeded but DB update failed for payment ${payment.id}. Manual reconciliation required.`, dbErr);
     res.status(500).json({
       error: "Transfer succeeded but database update failed. Please contact support with your transfer reference.",
@@ -494,6 +537,11 @@ router.post("/requirements/:requirementId/payment/submit-proof", requireAuth, as
 
   const parsed = SubmitWorkProofBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
+
+  if (parsed.data.proofUrl && !isSafeHttpUrl(parsed.data.proofUrl)) {
+    res.status(400).json({ error: "Invalid proof URL. Must be a valid http or https URL." });
+    return;
+  }
 
   const [payment] = await db.select().from(paymentsTable).where(eq(paymentsTable.requirementId, requirementId));
   if (!payment) { res.status(404).json({ error: "Payment not found" }); return; }
@@ -536,15 +584,13 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
   if (!payment) { res.status(404).json({ error: "Payment not found" }); return; }
   if (payment.buyerId !== req.user!.userId) { res.status(403).json({ error: "Forbidden" }); return; }
 
-  // 1. Guard against active dispute freezing
   if (payment.escrowStatus === "disputed") {
     res.status(409).json({ error: "Milestone approval and release is frozen due to an active dispute." });
     return;
   }
 
-  // 2. Guard against release state
   if (payment.escrowStatus !== "held" && payment.escrowStatus !== "in_progress") {
-    res.status(409).json({ error: `Cannot approve milestone: escrow status is currently '${payment.escrowStatus}'` });
+    res.status(409).json({ error: `Cannot approve milestone: payment status is currently '${payment.escrowStatus}'` });
     return;
   }
 
@@ -553,7 +599,6 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
   );
   if (!proof) { res.status(404).json({ error: "Work proof not found" }); return; }
 
-  // Ensure we don't double approve
   if (proof.buyerApproved) {
     res.status(400).json({ error: "This milestone proof has already been approved." });
     return;
@@ -561,19 +606,24 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
 
   let transferId: string | undefined;
 
-  // 3. If approved, trigger Razorpay Route disbursement
   if (parsed.data.approved) {
-    const [provider] = await db.select().from(usersTable).where(eq(usersTable.id, payment.providerId));
-    if (!provider || !provider.razorpayLinkedAccountId) {
-      res.status(400).json({ error: "Provider does not have a linked Razorpay account configured." });
+    const rzp = getRazorpayClient();
+    if (!rzp) {
+      res.status(503).json({ error: "Payment gateway is not configured for milestone disbursements." });
       return;
     }
 
-    const milestoneAmount = Number(payment.netToProvider) / payment.totalMilestones;
-    const amountInPaise = Math.round(milestoneAmount * 100);
+    const [provider] = await db.select().from(usersTable).where(eq(usersTable.id, payment.providerId));
+    if (!provider || !provider.razorpayLinkedAccountId || provider.razorpayLinkedAccountId.includes("mock")) {
+      res.status(422).json({ error: "Provider does not have a verified linked Razorpay account configured." });
+      return;
+    }
+
+    const netTotalPaise = Math.round(Number(payment.netToProvider) * 100);
+    const amountInPaise = Math.round(netTotalPaise / Math.max(payment.totalMilestones, 1));
 
     try {
-      const transfer = await razorpay.payments.transfer(payment.upiTransactionId!, {
+      const transfer = await rzp.client.payments.transfer(payment.upiTransactionId!, {
         transfers: [
           {
             account: provider.razorpayLinkedAccountId,
@@ -591,28 +641,20 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
         ],
       } as any);
 
-      const transferItem = (transfer as any).items?.[0] ?? transfer as any;
-      transferId = transferItem.id ?? `transfer_${Date.now().toString(36)}`;
-    } catch (err: any) {
-      // Sandbox compatibility block
-      const isSandboxError =
-        !process.env.RAZORPAY_KEY_SECRET ||
-        process.env.RAZORPAY_KEY_SECRET === "rzp_test_mocksecret" ||
-        err?.statusCode === 400;
-
-      if (isSandboxError) {
-        transferId = `sandbox_transfer_${Date.now().toString(36)}`;
-      } else {
-        res.status(502).json({
-          error: "Razorpay Route transfer failed. Milestone funds remain in escrow.",
-          details: err?.error?.description ?? String(err),
-        });
+      const transferItem = (transfer as any).items?.[0] ?? (transfer as any);
+      if (!transferItem?.id) {
+        res.status(502).json({ error: "Payment gateway did not return a confirmed transfer reference." });
         return;
       }
+      transferId = transferItem.id;
+    } catch {
+      res.status(502).json({
+        error: "Razorpay Route transfer failed. Milestone approval has not been committed.",
+      });
+      return;
     }
   }
 
-  // 4. Atomically update DB records inside a Drizzle transaction
   const [updatedProof] = await db.transaction(async (tx) => {
     const [updatedWp] = await tx.update(workProofsTable)
       .set({
@@ -649,7 +691,6 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
     const newCompleted = payment.milestonesCompleted + 1;
     const allDone = newCompleted >= payment.totalMilestones;
     if (allDone) {
-      // Recalculate OmniCredit score for the provider asynchronously
       recalculateOmniScore(payment.providerId).catch(() => {/* non-critical */});
     }
   }
@@ -671,49 +712,40 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
 });
 
 // ─── GET /requirements/:requirementId/payment/invoice ──────────────────────────
-// Streams a GST-compliant PDF invoice for completed (released) payments.
-// Accessible by both buyer and contractor of the requirement.
 router.get("/requirements/:requirementId/payment/invoice", requireAuth, async (req, res): Promise<void> => {
   const requirementId = Array.isArray(req.params.requirementId)
     ? req.params.requirementId[0]
     : req.params.requirementId;
 
-  // 1. Fetch payment record
   const [payment] = await db.select().from(paymentsTable).where(eq(paymentsTable.requirementId, requirementId));
   if (!payment) { res.status(404).json({ error: "Payment record not found" }); return; }
 
-  // 2. Only allow download once funds have been released
   if (payment.escrowStatus !== "released") {
     res.status(409).json({
-      error: `Invoice is only available once the escrow is released. Current status: '${payment.escrowStatus}'.`,
+      error: `Invoice is only available once payment release is completed. Current status: '${payment.escrowStatus}'.`,
     });
     return;
   }
 
-  // 3. Authorisation — only buyer or provider of this payment
   const requesterId = req.user!.userId;
-  if (requesterId !== payment.buyerId && requesterId !== payment.providerId) {
+  if (requesterId !== payment.buyerId && requesterId !== payment.providerId && !isAdminIdentity(req.user)) {
     res.status(403).json({ error: "Forbidden — you are not a party to this payment." });
     return;
   }
 
-  // 4. Fetch requirement for title
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
   if (!requirement) { res.status(404).json({ error: "Requirement not found" }); return; }
 
-  // 5. Fetch buyer and provider user records
   const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, payment.buyerId));
   const [provider] = await db.select().from(usersTable).where(eq(usersTable.id, payment.providerId));
 
   if (!buyer || !provider) { res.status(404).json({ error: "User records not found" }); return; }
 
-  // 6. Build a deterministic invoice number
   const invoiceNumber = `OBI-${Date.now().toString(36).toUpperCase()}-${requirementId.substring(0, 6).toUpperCase()}`;
   const invoiceDate = new Date().toLocaleDateString("en-IN", {
     day: "2-digit", month: "long", year: "numeric",
   });
 
-  // 7. Stream PDF
   const { streamGstInvoice } = await import("../lib/gst-invoice.js");
   streamGstInvoice(res, {
     invoiceNumber,

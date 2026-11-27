@@ -10,6 +10,8 @@ import {
 } from "../db/schema.js";
 import { replenishTendersIfNeeded, getActiveTendersCount } from "../services/autonomous-engine.js";
 import { harvestRealIndianTenders } from "../services/real-tender-scraper.js";
+import { requireAuth, requireAdmin } from "../middlewares/auth";
+import { isSafeHttpUrl } from "../lib/security.js";
 
 const router: IRouter = Router();
 
@@ -555,6 +557,11 @@ export async function handleAffiliateRedirect(req: Request, res: Response): Prom
       }
     }
 
+    if (!isSafeHttpUrl(finalUrl)) {
+      res.redirect(302, "https://omnibid.in");
+      return;
+    }
+
     res.redirect(302, finalUrl);
   } catch (error: any) {
     console.error("Error handling affiliate redirect:", error);
@@ -845,18 +852,31 @@ export async function handleConfigureLiveLinks(req: Request, res: Response): Pro
     const { cuelinksPubId, amazonAssociateTag, merchantUpiId, partnerOverrides } = req.body;
 
     if (typeof cuelinksPubId === "string") {
-      liveAffiliateConfig.cuelinksPubId = cuelinksPubId.trim();
+      liveAffiliateConfig.cuelinksPubId = cuelinksPubId.trim().slice(0, 128);
     }
     if (typeof amazonAssociateTag === "string") {
-      liveAffiliateConfig.amazonAssociateTag = amazonAssociateTag.trim();
+      liveAffiliateConfig.amazonAssociateTag = amazonAssociateTag.trim().slice(0, 64);
     }
     if (typeof merchantUpiId === "string") {
-      liveAffiliateConfig.merchantUpiId = merchantUpiId.trim();
+      const cleanedUpi = merchantUpiId.trim();
+      if (cleanedUpi && !/^[a-zA-Z0-9._-]{2,64}@[a-zA-Z]{2,32}$/.test(cleanedUpi)) {
+        res.status(400).json({ error: "Invalid merchant UPI ID format" });
+        return;
+      }
+      liveAffiliateConfig.merchantUpiId = cleanedUpi;
     }
-    if (partnerOverrides && typeof partnerOverrides === "object") {
+    if (partnerOverrides && typeof partnerOverrides === "object" && !Array.isArray(partnerOverrides)) {
+      const validatedOverrides: Record<string, string> = {};
+      for (const [offerKey, rawUrl] of Object.entries(partnerOverrides)) {
+        if (typeof rawUrl !== "string" || !isSafeHttpUrl(rawUrl)) {
+          res.status(400).json({ error: `Invalid override URL for offer "${offerKey}". Must be a valid http/https URL.` });
+          return;
+        }
+        validatedOverrides[offerKey] = rawUrl.trim();
+      }
       liveAffiliateConfig.partnerOverrides = {
         ...liveAffiliateConfig.partnerOverrides,
-        ...partnerOverrides,
+        ...validatedOverrides,
       };
     }
 
@@ -875,7 +895,7 @@ export async function handleConfigureLiveLinks(req: Request, res: Response): Pro
     });
   } catch (error: any) {
     console.error("Error updating live affiliate configuration:", error);
-    res.status(500).json({ error: error?.message || "Failed to update affiliate config" });
+    res.status(500).json({ error: "Failed to update affiliate config" });
   }
 }
 
@@ -956,18 +976,18 @@ export async function handleAutonomousCycle(req: Request, res: Response): Promis
 router.get("/contextual", handleGetContextual);
 router.get("/affiliate/contextual", handleGetContextual);
 
-router.get("/live-config", handleGetLiveConfig);
-router.get("/affiliate/live-config", handleGetLiveConfig);
-router.post("/configure-live-links", handleConfigureLiveLinks);
-router.post("/affiliate/configure-live-links", handleConfigureLiveLinks);
+router.get("/live-config", requireAuth, requireAdmin, handleGetLiveConfig);
+router.get("/affiliate/live-config", requireAuth, requireAdmin, handleGetLiveConfig);
+router.post("/configure-live-links", requireAuth, requireAdmin, handleConfigureLiveLinks);
+router.post("/affiliate/configure-live-links", requireAuth, requireAdmin, handleConfigureLiveLinks);
 
 router.get("/r/:offerId", handleAffiliateRedirect);
 router.get("/affiliate/r/:offerId", handleAffiliateRedirect);
 
-router.get("/stats", handleGetAffiliateStats);
-router.get("/affiliate/stats", handleGetAffiliateStats);
+router.get("/stats", requireAuth, requireAdmin, handleGetAffiliateStats);
+router.get("/affiliate/stats", requireAuth, requireAdmin, handleGetAffiliateStats);
 
-router.post("/autonomous-cycle", handleAutonomousCycle);
-router.post("/affiliate/autonomous-cycle", handleAutonomousCycle);
+router.post("/autonomous-cycle", requireAuth, requireAdmin, handleAutonomousCycle);
+router.post("/affiliate/autonomous-cycle", requireAuth, requireAdmin, handleAutonomousCycle);
 
 export default router;

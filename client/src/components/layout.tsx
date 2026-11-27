@@ -104,7 +104,10 @@ export default function Layout({ children }: LayoutProps) {
     user?.role === "retail_buyer" ||
     user?.role === "enterprise_buyer";
 
-  const isAdmin = (user?.trustScore ?? 0) >= 100 || user?.email?.endsWith?.("@omnibid.admin");
+  const isAdmin =
+    (user?.role as string | undefined) === "admin" ||
+    (user?.trustScore ?? 0) >= 100 ||
+    user?.email?.endsWith?.("@omnibid.admin");
 
   return (
     <div className="min-h-screen bg-background">
@@ -117,8 +120,14 @@ export default function Layout({ children }: LayoutProps) {
                 <span>OmniBid</span>
               </Link>
               <nav className="hidden lg:flex items-center gap-4">
-                <Link href="/requirements" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
+                <Link href="/hyderabad-civil-works" className="text-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap">
+                  Hyderabad Pilot
+                </Link>
+                <Link href="/requirements" className="text-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap">
                   {t("browse")}
+                </Link>
+                <Link href="/compliance" className="text-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap">
+                  Tax &amp; Rules
                 </Link>
                 {isBuyer && (
                   <Link href="/requirements/new" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
@@ -315,7 +324,11 @@ export default function Layout({ children }: LayoutProps) {
                       </DropdownMenuItem>
                       <DropdownMenuItem onClick={() => setLocation("/referral")} data-testid="menu-referral">
                         <Gift className="h-4 w-4 mr-2" />
-                        Refer &amp; Earn
+                        Pilot Referrals
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => setLocation("/growth")} data-testid="menu-growth-hub">
+                        <TrendingUp className="h-4 w-4 mr-2" />
+                        Growth &amp; GTM Hub
                       </DropdownMenuItem>
                       <DropdownMenuItem onClick={() => setLocation("/finance")} data-testid="menu-finance">
                         <IndianRupee className="h-4 w-4 mr-2" />

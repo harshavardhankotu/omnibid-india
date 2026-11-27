@@ -8,11 +8,23 @@ import router from "./routes";
 import seoRouter from "./routes/seo.js";
 import { logger } from "./lib/logger";
 import { httpCompression } from "./middlewares/compression.js";
+import { isAllowedCorsOrigin } from "./lib/security.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app: Express = express();
+
+app.disable("x-powered-by");
+
+// Baseline security headers (intentionally omitting X-Frame-Options to preserve embedded preview support)
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-DNS-Prefetch-Control", "off");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(self)");
+  next();
+});
 
 app.use(httpCompression);
 
@@ -44,35 +56,42 @@ const allowedOrigins = process.env.ALLOWED_ORIGINS
       "https://omnibid-client.vercel.app",
       "capacitor://localhost",
       process.env.CLIENT_URL || "",
+      process.env.APP_URL || "",
+      process.env.APP_BASE_URL || "",
     ].filter(Boolean);
 
-app.use(
+app.use((req, res, next) => {
+  const requestHost =
+    (req.headers["x-forwarded-host"] as string | undefined) || req.headers.host;
   cors({
     origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
-      const cleanOrigin = origin.replace(/\/$/, "");
-      const cleanAllowed = allowedOrigins.map((o) => o.trim().replace(/\/$/, ""));
-      const isVercel = /\.vercel\.app$/.test(cleanOrigin);
-      const isCloudRun = /\.run\.app$/.test(cleanOrigin);
-
-      if (cleanAllowed.includes(cleanOrigin) || cleanAllowed.includes("*") || isVercel || isCloudRun) {
+      if (isAllowedCorsOrigin(origin, allowedOrigins, requestHost)) {
         callback(null, true);
       } else {
-        callback(new Error(`Not allowed by CORS: ${origin}`));
+        callback(new Error("Origin not allowed by CORS"));
       }
     },
     credentials: true,
+  })(req, res, next);
+});
+
+// Route-scoped 6 MB JSON body limit strictly for multimodal AI photo/PDF routes (4 MB decoded file cap)
+app.use(
+  ["/api/ai/boq-draft", "/api/ai/document-analyze"],
+  express.json({
+    limit: "6mb",
   })
 );
 
 app.use(
   express.json({
-    verify: (req: any, res, buf) => {
+    limit: "1mb",
+    verify: (req: any, _res, buf) => {
       req.rawBody = buf;
     },
   })
 );
-app.use(express.urlencoded({ extended: true }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
 // 0. High-availability Health checks for Render, keep-alive crons, and cloud balancers
 app.get(["/healthz", "/health"], (_req, res) => {
@@ -147,15 +166,21 @@ if (clientDistPath) {
   });
 }
 
-// 4. Resilient API error handler
+// 4. Resilient API error handler (never expose internal stack traces or DB error messages)
 app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
   logger.error({ err, path: req.path }, "Unhandled request error");
   if (req.path.startsWith("/api")) {
     const msg = String(err?.message || "");
-    if (msg.includes("ECONNREFUSED") || msg.includes("connect") || msg.includes("timeout")) {
-      return res.status(503).json({ error: "Service temporarily unavailable (database offline)" });
+    if (msg.includes("CORS")) {
+      return res.status(403).json({ error: "Cross-origin request blocked" });
     }
-    return res.status(err?.status || 500).json({ error: err?.message || "Internal server error" });
+    if (msg.includes("ECONNREFUSED") || msg.includes("connect") || msg.includes("timeout")) {
+      return res.status(503).json({ error: "Service temporarily unavailable" });
+    }
+    const status = typeof err?.status === "number" && err.status >= 400 && err.status < 500 ? err.status : 500;
+    return res.status(status).json({
+      error: status >= 500 ? "Internal server error" : (err?.message || "Request failed"),
+    });
   }
   res.status(500).send("Internal Server Error");
 });

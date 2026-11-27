@@ -71,17 +71,43 @@ export default function Home() {
               <Button
                 variant="ghost"
                 size="sm"
+                onClick={() => setLocation("/hyderabad-civil-works")}
+                className="hidden sm:inline-flex text-amber-200 hover:text-white hover:bg-white/10 font-medium whitespace-nowrap"
+                data-testid="button-home-hyderabad-pilot"
+              >
+                Hyderabad Pilot
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => setLocation("/requirements")}
-                className="hidden sm:inline-flex text-white/90 hover:text-white hover:bg-white/10 font-medium"
+                className="hidden sm:inline-flex text-white/90 hover:text-white hover:bg-white/10 font-medium whitespace-nowrap"
               >
                 Browse Auctions
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setLocation("/compliance")}
+                className="hidden md:inline-flex text-white/90 hover:text-white hover:bg-white/10 font-medium whitespace-nowrap"
+                data-testid="button-home-tax-rules"
+              >
+                State &amp; Tax Rules
               </Button>
               {user ? (
                 <>
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => setLocation("/dashboard")}
+                    onClick={() =>
+                      setLocation(
+                        user.role === "provider" ||
+                          user.role === "solo_provider" ||
+                          user.role === "agency_provider"
+                          ? "/dashboard/provider"
+                          : "/dashboard/buyer"
+                      )
+                    }
                     className="text-white/90 hover:text-white hover:bg-white/10 font-medium"
                   >
                     Dashboard

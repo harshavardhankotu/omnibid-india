@@ -1,33 +1,40 @@
 import { Router, type IRouter } from "express";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import path from "path";
 import { logger } from "../lib/logger";
+import { requireAuth, requireAdmin } from "../middlewares/auth";
 
 const router: IRouter = Router();
 
-router.post("/seed", (req, res) => {
+router.post("/seed", requireAuth, requireAdmin, (_req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    res.status(403).json({ error: "Database seeding is disabled in production" });
+    return;
+  }
+
   logger.info("Triggering database seed via QA route");
-  
-  // Execute the seed-demo script from the drizzle package
+
   const projectRoot = path.resolve(process.cwd(), "..");
-  const command = "pnpm --filter @omnibid/db run seed-demo";
-  
-  exec(command, { cwd: projectRoot }, (error, stdout, stderr) => {
-    if (error) {
-      logger.error({ error, stderr }, "Seed command failed");
-      return res.status(500).json({ error: "Seed failed", details: stderr });
+  execFile(
+    "pnpm",
+    ["--filter", "@omnibid/db", "run", "seed-demo"],
+    { cwd: projectRoot, timeout: 60000 },
+    (error, stdout, stderr) => {
+      if (error) {
+        logger.error({ error, stderr }, "Seed command failed");
+        res.status(500).json({ error: "Seed failed" });
+        return;
+      }
+      logger.info({ stdout }, "Seed command succeeded");
+      res.json({ message: "Database seeded successfully" });
     }
-    logger.info({ stdout }, "Seed command succeeded");
-    res.json({ message: "Database seeded successfully", output: stdout });
-  });
+  );
 });
 
-router.get("/health", (req, res) => {
+router.get("/health", (_req, res) => {
   res.json({
     status: "ok",
-    version: "0.1.0-phase-a",
     timestamp: new Date().toISOString(),
-    env: process.env.NODE_ENV,
   });
 });
 

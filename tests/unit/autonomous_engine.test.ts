@@ -14,12 +14,23 @@ import { lookupPinCode } from "../../server/src/services/smart-parser.service.js
 import { validateGSTIN } from "../../server/src/lib/gstin-tds.js";
 import { extendedAuctions } from "../../server/src/routes/auction.js";
 import { getRecentBroadcasts } from "../../server/src/services/auto-broadcaster.js";
+import { signToken } from "../../server/src/middlewares/auth.js";
 
 describe("Step 3: Self-Driving Marketplace Automations & Autonomous Engine", { timeout: 15000 }, () => {
   let server: Server;
   let baseUrl: string;
+  let adminToken: string;
+  let previousAdminEmails: string | undefined;
 
   beforeAll(async () => {
+    previousAdminEmails = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = "admin@omnibid.admin";
+    adminToken = signToken({
+      userId: "00000000-0000-0000-0000-000000000100",
+      email: "admin@omnibid.admin",
+      role: "both",
+    });
+
     await new Promise<void>((resolve) => {
       server = app.listen(0, () => {
         const address = server.address();
@@ -32,6 +43,11 @@ describe("Step 3: Self-Driving Marketplace Automations & Autonomous Engine", { t
   });
 
   afterAll(async () => {
+    if (previousAdminEmails === undefined) {
+      delete process.env.ADMIN_EMAILS;
+    } else {
+      process.env.ADMIN_EMAILS = previousAdminEmails;
+    }
     stopAutonomousReplenisher();
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
@@ -172,10 +188,19 @@ describe("Step 3: Self-Driving Marketplace Automations & Autonomous Engine", { t
   });
 
   describe("4. HTTP Integration Endpoints", () => {
-    it("POST /api/affiliate/autonomous-cycle executes cycle with replenished tenders telemetry", async () => {
-      const res = await fetch(`${baseUrl}/api/affiliate/autonomous-cycle`, {
+    it("POST /api/affiliate/autonomous-cycle rejects unauthenticated callers and executes cycle for admin", async () => {
+      const unauthRes = await fetch(`${baseUrl}/api/affiliate/autonomous-cycle`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+      });
+      expect(unauthRes.status).toBe(401);
+
+      const res = await fetch(`${baseUrl}/api/affiliate/autonomous-cycle`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
       });
 
       expect(res.status).toBe(200);
@@ -192,11 +217,21 @@ describe("Step 3: Self-Driving Marketplace Automations & Autonomous Engine", { t
       expect(data.broadcasts.length).toBeGreaterThan(0);
     });
 
-    it("POST /api/auctions/:requirementId/simulate-activity triggers live bidding war", async () => {
+    it("POST /api/auctions/:requirementId/simulate-activity triggers live bidding war for admin", async () => {
       const testReqId = "req-api-sim-war-789";
-      const res = await fetch(`${baseUrl}/api/auctions/${testReqId}/simulate-activity`, {
+      const unauthRes = await fetch(`${baseUrl}/api/auctions/${testReqId}/simulate-activity`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ forceAntiSniping: true }),
+      });
+      expect(unauthRes.status).toBe(401);
+
+      const res = await fetch(`${baseUrl}/api/auctions/${testReqId}/simulate-activity`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({ forceAntiSniping: true }),
       });
 
@@ -210,8 +245,13 @@ describe("Step 3: Self-Driving Marketplace Automations & Autonomous Engine", { t
       expect(data.extended).toBe(true);
     });
 
-    it("GET /api/affiliate/stats includes live activeTendersCount", async () => {
-      const res = await fetch(`${baseUrl}/api/affiliate/stats`);
+    it("GET /api/affiliate/stats includes live activeTendersCount for admin", async () => {
+      const unauthRes = await fetch(`${baseUrl}/api/affiliate/stats`);
+      expect(unauthRes.status).toBe(401);
+
+      const res = await fetch(`${baseUrl}/api/affiliate/stats`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
       expect(res.status).toBe(200);
       const data: any = await res.json();
 

@@ -21,6 +21,7 @@ import { useAuth } from "@/lib/auth";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { ArrowLeft, CheckCircle2, Clock, IndianRupee, MessageSquare, Send, XCircle } from "lucide-react";
+import { AiNegotiationCopilot } from "@/components/ai-negotiation-copilot";
 
 export default function Negotiate() {
   const { requirementId, providerId } = useParams<{ requirementId: string; providerId: string }>();
@@ -251,6 +252,17 @@ export default function Negotiate() {
                   </Button>
                 </div>
               </div>
+            )}
+
+            {/* Inline AI Translator, Reply Drafter & Scope Amendment Summarizer */}
+            {requirementId && (
+              <AiNegotiationCopilot
+                requirementId={requirementId}
+                providerId={isBuyer ? providerId : undefined}
+                messageCount={messages.length}
+                disabled={neg?.counterOfferStatus === "accepted"}
+                onInsertMessage={(draft) => setText(draft)}
+              />
             )}
 
             {/* Message input */}

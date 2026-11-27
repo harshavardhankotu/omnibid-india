@@ -1,17 +1,22 @@
-import crypto from "crypto";
 import Razorpay from "razorpay";
 import { db } from "../db/connection.js";
 import { escrow_payments, requirements, bids, users } from "../db/schema.js";
 import { eq } from "drizzle-orm";
+import { isConfiguredSecret, verifyHmacSha256TimingSafe } from "../lib/security.js";
 
-const razorpayKeyId = process.env.RAZORPAY_KEY_ID || "rzp_test_mockKeyId";
-const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET || "rzp_test_mockSecret";
-const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || "mock_webhook_secret_key";
-
-export const razorpay = new Razorpay({
-  key_id: razorpayKeyId,
-  key_secret: razorpayKeySecret,
-});
+function getConfiguredRazorpay(): { client: Razorpay; keySecret: string } {
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!isConfiguredSecret(keyId) || !isConfiguredSecret(keySecret)) {
+    const err: any = new Error("Payment gateway credentials are not configured");
+    err.statusCode = 503;
+    throw err;
+  }
+  return {
+    client: new Razorpay({ key_id: keyId, key_secret: keySecret }),
+    keySecret,
+  };
+}
 
 export interface EscrowOrderResult {
   orderId: string;
@@ -28,10 +33,8 @@ export interface TDSCalculationOptions {
 }
 
 /**
- * Validates and computes TDS deduction in strict compliance with Indian Income Tax Act:
- * - Section 194C (Works Contracts / Construction): 1% for Individual/HUF, 2% for Company/LLP
- * - Section 194J (Professional / Technical Fees): 10% for Professional Services, 2% for Technical Services
- * - Statutory single contract threshold: Exemption if <= ₹30,000
+ * Computes TDS deduction estimate using integer paise math.
+ * NEEDS PROFESSIONAL REVIEW: Statutory rates and thresholds should be confirmed with a CA.
  */
 export function computeContractTDS(options: TDSCalculationOptions): {
   section: "194C" | "194J";
@@ -39,9 +42,9 @@ export function computeContractTDS(options: TDSCalculationOptions): {
   tdsAmount: number;
 } {
   const { bidAmount, sector, vendorEntityType = "individual" } = options;
+  const bidPaise = Math.round(bidAmount * 100);
 
-  // Statutory exemption threshold under Sec 194C/J: ₹30,000 for single contract
-  if (bidAmount <= 30000) {
+  if (bidPaise <= 3000000) {
     return {
       section: sector === "Construction" ? "194C" : "194J",
       tdsRate: 0,
@@ -49,72 +52,72 @@ export function computeContractTDS(options: TDSCalculationOptions): {
     };
   }
 
-  // Section 194C: Works Contracts (Construction / Civil Works)
   if (sector === "Construction") {
     const isIndividual = vendorEntityType === "individual" || vendorEntityType === "huf";
-    const rate = isIndividual ? 0.01 : 0.02; // 1% Individual/HUF, 2% Company/LLP
+    const rateBps = isIndividual ? 100 : 200; // 1% or 2%
+    const tdsPaise = Math.round((bidPaise * rateBps) / 10000);
     return {
       section: "194C",
-      tdsRate: rate,
-      tdsAmount: Math.round(bidAmount * rate * 100) / 100,
+      tdsRate: rateBps / 10000,
+      tdsAmount: tdsPaise / 100,
     };
   }
 
-  // Section 194J: Professional & Technical Services (IT, Legal, etc.)
   const isProfessional = sector === "Legal";
-  const rate = isProfessional ? 0.10 : 0.02; // 10% for Professional Services, 2% for Technical Services
+  const rateBps = isProfessional ? 1000 : 200; // 10% or 2%
+  const tdsPaise = Math.round((bidPaise * rateBps) / 10000);
   return {
     section: "194J",
-    tdsRate: rate,
-    tdsAmount: Math.round(bidAmount * rate * 100) / 100,
+    tdsRate: rateBps / 10000,
+    tdsAmount: tdsPaise / 100,
   };
 }
 
 export class EscrowService {
   /**
-   * 1. Create Razorpay Escrow Order with 2% platform fee
+   * 1. Create Razorpay Payment Order with 2% platform fee (integer paise math, fail closed if gateway unconfigured)
    */
   static async createEscrowOrder(requirementId: string, bidId: string): Promise<EscrowOrderResult> {
     const [bidRecord] = await db.select().from(bids).where(eq(bids.id, bidId)).limit(1);
-    if (!bidRecord) {
-      throw new Error("Bid not found");
+    if (!bidRecord || bidRecord.requirement_id !== requirementId) {
+      const err: any = new Error("Bid not found for this requirement");
+      err.statusCode = 404;
+      throw err;
     }
 
-    const bidAmount = parseFloat(bidRecord.bid_amount);
-    const platformFee = Math.round(bidAmount * 0.02 * 100) / 100; // 2% platform fee
-    const totalAmount = bidAmount + platformFee;
-    const totalAmountPaise = Math.round(totalAmount * 100);
-
-    let orderId = `order_${Date.now()}`;
-    try {
-      if (process.env.RAZORPAY_KEY_ID && !process.env.RAZORPAY_KEY_ID.includes("mock")) {
-        const order = await razorpay.orders.create({
-          amount: totalAmountPaise,
-          currency: "INR",
-          receipt: `rcpt_${bidId.slice(0, 8)}`,
-          notes: {
-            requirementId,
-            bidId,
-            platformFee: platformFee.toString(),
-          },
-        });
-        orderId = order.id;
-      }
-    } catch (err: any) {
-      console.warn("Razorpay API order creation failed, falling back to mock order ID:", err?.message);
+    const bidPaise = Math.round(parseFloat(bidRecord.bid_amount) * 100);
+    if (!Number.isFinite(bidPaise) || bidPaise <= 0) {
+      const err: any = new Error("Invalid persisted bid amount");
+      err.statusCode = 400;
+      throw err;
     }
+
+    const platformFeePaise = Math.round((bidPaise * 200) / 10000); // 2%
+    const totalAmountPaise = bidPaise + platformFeePaise;
+    const { client } = getConfiguredRazorpay();
+
+    const order = await client.orders.create({
+      amount: totalAmountPaise,
+      currency: "INR",
+      receipt: `rcpt_${bidId.slice(0, 8)}`,
+      notes: {
+        requirementId,
+        bidId,
+        platformFeePaise: platformFeePaise.toString(),
+      },
+    });
 
     return {
-      orderId,
+      orderId: order.id,
       totalAmountPaise,
-      bidAmount,
-      platformFee,
+      bidAmount: bidPaise / 100,
+      platformFee: platformFeePaise / 100,
       currency: "INR",
     };
   }
 
   /**
-   * 2. Verify signature and commit escrow payment state to 'held' with Section 194C / 194J TDS deduction
+   * 2. Verify cryptographic signature (constant-time, fail-closed) and record milestone payment state
    */
   static async verifyAndHoldEscrow(params: {
     requirementId: string;
@@ -125,58 +128,54 @@ export class EscrowService {
   }): Promise<boolean> {
     const { requirementId, bidId, razorpayOrderId, razorpayPaymentId, signature } = params;
 
-    // Cryptographic signature check
+    const { keySecret } = getConfiguredRazorpay();
     const body = `${razorpayOrderId}|${razorpayPaymentId}`;
-    const expectedSignature = crypto
-      .createHmac("sha256", razorpayKeySecret)
-      .update(body.toString())
-      .digest("hex");
 
-    const isMock = razorpayKeyId.includes("mock") || process.env.NODE_ENV !== "production";
-    if (!isMock && expectedSignature !== signature) {
-      throw new Error("Invalid Razorpay cryptographic signature");
+    if (!verifyHmacSha256TimingSafe(body, signature, keySecret)) {
+      const err: any = new Error("Invalid Razorpay cryptographic signature");
+      err.statusCode = 400;
+      throw err;
     }
 
     const [bidRecord] = await db.select().from(bids).where(eq(bids.id, bidId)).limit(1);
-    if (!bidRecord) {
-      throw new Error("Bid record not found for escrow verification");
+    if (!bidRecord || bidRecord.requirement_id !== requirementId) {
+      const err: any = new Error("Bid record not found for requirement");
+      err.statusCode = 404;
+      throw err;
     }
 
     const [reqRecord] = await db.select().from(requirements).where(eq(requirements.id, requirementId)).limit(1);
     const [providerRecord] = await db.select().from(users).where(eq(users.id, bidRecord.provider_id)).limit(1);
 
-    const bidAmount = parseFloat(bidRecord.bid_amount);
-    const platformFee = Math.round(bidAmount * 0.02 * 100) / 100;
-    const totalAmount = bidAmount + platformFee;
-    
-    // Indian TDS: Distinct Section 194C vs 194J based on entity type and sector
+    const bidPaise = Math.round(parseFloat(bidRecord.bid_amount) * 100);
+    const platformFeePaise = Math.round((bidPaise * 200) / 10000);
+    const totalAmountPaise = bidPaise + platformFeePaise;
+
     const { tdsAmount } = computeContractTDS({
-      bidAmount,
+      bidAmount: bidPaise / 100,
       sector: reqRecord?.sector || "IT",
       vendorEntityType: providerRecord?.entity_type || "individual",
     });
-    const netPayout = bidAmount - tdsAmount;
+    const tdsPaise = Math.round(tdsAmount * 100);
+    const netPayoutPaise = Math.max(0, bidPaise - tdsPaise);
 
-    // Save escrow record
     await db.insert(escrow_payments).values({
       requirement_id: requirementId,
       bid_id: bidId,
       razorpay_order_id: razorpayOrderId,
       razorpay_payment_id: razorpayPaymentId,
-      total_amount: totalAmount.toFixed(2),
-      platform_fee: platformFee.toFixed(2),
-      tds_amount: tdsAmount.toFixed(2),
-      net_provider_payout: netPayout.toFixed(2),
+      total_amount: (totalAmountPaise / 100).toFixed(2),
+      platform_fee: (platformFeePaise / 100).toFixed(2),
+      tds_amount: (tdsPaise / 100).toFixed(2),
+      net_provider_payout: (netPayoutPaise / 100).toFixed(2),
       status: "held",
     }).onConflictDoNothing();
 
-    // Transition requirement status to 'in_escrow'
     await db
       .update(requirements)
       .set({ status: "in_escrow" })
       .where(eq(requirements.id, requirementId));
 
-    // Accept winning bid
     await db
       .update(bids)
       .set({ status: "accepted" })
@@ -186,8 +185,7 @@ export class EscrowService {
   }
 
   /**
-   * 3. Release Milestone Disbursement via Razorpay Route
-   * Enforces TDS deduction and blocks execution with 409 Conflict if disputed.
+   * 3. Release Milestone Disbursement via Razorpay Route (fail-closed if provider linked account or transfer fails)
    */
   static async releaseMilestoneDisbursement(escrowId: string, milestoneIndex: number): Promise<any> {
     const [escrow] = await db
@@ -197,50 +195,64 @@ export class EscrowService {
       .limit(1);
 
     if (!escrow) {
-      throw new Error("Escrow record not found");
+      const err: any = new Error("Payment record not found");
+      err.statusCode = 404;
+      throw err;
     }
 
-    // Guard: Block if disputed
     if (escrow.status === "disputed") {
       const err: any = new Error("409 Conflict: Funds cannot be released while in active dispute status");
       err.statusCode = 409;
       throw err;
     }
 
-    const [bidRecord] = await db.select().from(bids).where(eq(bids.id, escrow.bid_id)).limit(1);
-    const [provider] = await db.select().from(users).where(eq(users.id, bidRecord.provider_id)).limit(1);
-
-    const totalMilestones = Math.max(bidRecord.milestone_count, 1);
-    const netTotal = parseFloat(escrow.net_provider_payout);
-    const milestonePayout = Math.round((netTotal / totalMilestones) * 100) / 100;
-    const milestonePayoutPaise = Math.round(milestonePayout * 100);
-
-    const targetAccount = provider?.razorpay_account_id || "acc_mock_provider_001";
-
-    let transferId = `trf_mock_${Date.now()}`;
-    try {
-      if (process.env.RAZORPAY_KEY_ID && !process.env.RAZORPAY_KEY_ID.includes("mock")) {
-        // Trigger Razorpay Route transfer
-        const transfer = await (razorpay.payments as any).transfer(escrow.razorpay_payment_id, {
-          transfers: [
-            {
-              account: targetAccount,
-              amount: milestonePayoutPaise,
-              currency: "INR",
-              notes: {
-                escrowId,
-                milestoneIndex: milestoneIndex.toString(),
-              },
-            },
-          ],
-        });
-        transferId = transfer.id || transferId;
-      }
-    } catch (e: any) {
-      console.warn("Razorpay Route transfer mocked or failed:", e?.message);
+    if (escrow.status === "released") {
+      const err: any = new Error("Payment has already been released");
+      err.statusCode = 409;
+      throw err;
     }
 
-    // Check if this was the final milestone
+    const [bidRecord] = await db.select().from(bids).where(eq(bids.id, escrow.bid_id)).limit(1);
+    if (!bidRecord) {
+      const err: any = new Error("Associated bid not found");
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const [provider] = await db.select().from(users).where(eq(users.id, bidRecord.provider_id)).limit(1);
+    const targetAccount = provider?.razorpay_account_id;
+    if (!targetAccount || targetAccount.includes("mock")) {
+      const err: any = new Error("Provider does not have a verified Razorpay linked account configured");
+      err.statusCode = 422;
+      throw err;
+    }
+
+    const totalMilestones = Math.max(bidRecord.milestone_count, 1);
+    const netTotalPaise = Math.round(parseFloat(escrow.net_provider_payout) * 100);
+    const milestonePayoutPaise = Math.round(netTotalPaise / totalMilestones);
+
+    const { client } = getConfiguredRazorpay();
+    const transfer = await (client.payments as any).transfer(escrow.razorpay_payment_id, {
+      transfers: [
+        {
+          account: targetAccount,
+          amount: milestonePayoutPaise,
+          currency: "INR",
+          notes: {
+            escrowId,
+            milestoneIndex: milestoneIndex.toString(),
+          },
+        },
+      ],
+    });
+
+    const transferId = transfer?.id || transfer?.items?.[0]?.id;
+    if (!transferId) {
+      const err: any = new Error("Payment gateway did not return a confirmed transfer ID");
+      err.statusCode = 502;
+      throw err;
+    }
+
     const isFinalMilestone = milestoneIndex >= totalMilestones;
     if (isFinalMilestone) {
       await db
@@ -259,7 +271,7 @@ export class EscrowService {
       escrowId,
       milestoneIndex,
       transferId,
-      disbursedAmount: milestonePayout,
+      disbursedAmount: milestonePayoutPaise / 100,
       isFullyReleased: isFinalMilestone,
     };
   }

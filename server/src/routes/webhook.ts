@@ -1,56 +1,46 @@
 import { Router, type IRouter } from "express";
-import crypto from "crypto";
 import { eq } from "drizzle-orm";
 import { db } from "../db/connection.js";
-import { webhook_events, escrow_payments, requirements, disputes, users } from "../db/schema.js";
+import { webhook_events, escrow_payments, requirements, disputes } from "../db/schema.js";
+import { isConfiguredSecret, verifyHmacSha256TimingSafe } from "../lib/security.js";
 
 const router: IRouter = Router();
 
 /**
- * Verifies Razorpay Webhook HMAC-SHA256 signature using rawBody
+ * Verifies Razorpay Webhook HMAC-SHA256 signature using exact rawBody (constant-time, fail-closed)
  */
 export function verifyWebhookSignature(rawBody: string | Buffer, signature: string, secret: string): boolean {
-  if (!signature || !secret) return false;
-  const bodyString = typeof rawBody === "string" ? rawBody : rawBody.toString("utf-8");
-  const expectedSignature = crypto
-    .createHmac("sha256", secret)
-    .update(bodyString)
-    .digest("hex");
-
-  try {
-    const a = Buffer.from(expectedSignature);
-    const b = Buffer.from(signature);
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b);
-  } catch {
-    return false;
-  }
+  return verifyHmacSha256TimingSafe(rawBody, signature, secret);
 }
 
 /**
  * POST /api/webhook/razorpay
- * Hardened webhook receiver with HMAC-SHA256 signature check, atomic idempotency replay protection,
- * and transactional state handling for payment.captured, transfer.processed, and dispute.created.
+ * Hardened webhook receiver with fail-closed HMAC-SHA256 signature check, atomic idempotency replay protection,
+ * amount/currency verification, and transactional state handling.
  */
 router.post("/webhook/razorpay", async (req, res): Promise<void> => {
-  const signature = req.headers["x-razorpay-signature"] as string;
-  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || "";
+  const signature = req.headers["x-razorpay-signature"] as string | undefined;
+  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
 
-  // 1. Validate cryptographic webhook signature
+  if (!isConfiguredSecret(webhookSecret)) {
+    res.status(503).json({ error: "Razorpay webhook secret is not configured" });
+    return;
+  }
+
   const rawBody = (req as any).rawBody;
-  const bodyBuffer = rawBody || Buffer.from(JSON.stringify(req.body));
-  const isMock = !webhookSecret || webhookSecret.includes("mock") || process.env.NODE_ENV !== "production";
+  if (!rawBody) {
+    res.status(400).json({ error: "Raw request body unavailable for signature verification" });
+    return;
+  }
 
-  if (!isMock) {
-    const isValid = verifyWebhookSignature(bodyBuffer, signature, webhookSecret);
-    if (!isValid) {
-      res.status(400).json({ error: "Invalid Razorpay webhook signature" });
-      return;
-    }
+  const isValid = verifyWebhookSignature(rawBody, signature || "", webhookSecret);
+  if (!isValid) {
+    res.status(400).json({ error: "Invalid Razorpay webhook signature" });
+    return;
   }
 
   const { event, payload } = req.body;
-  const eventId = (req.body?.event_id as string) || (req.headers["x-razorpay-event-id"] as string) || (req.body?.id as string);
+  const eventId = (req.headers["x-razorpay-event-id"] as string) || (req.body?.event_id as string) || (req.body?.id as string);
 
   if (!eventId) {
     res.status(400).json({ error: "Missing event_id in webhook payload" });
@@ -79,7 +69,6 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
       .onConflictDoNothing()
       .returning();
 
-    // Replay detection: If no row was inserted, event was previously processed
     if (!inserted) {
       res.status(200).json({
         status: "skipped",
@@ -100,16 +89,27 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
       const paymentEntity = payload?.payment?.entity;
       const razorpayPaymentId = paymentEntity?.id;
       const razorpayOrderId = paymentEntity?.order_id;
+      const reportedAmountPaise = Number(paymentEntity?.amount ?? 0);
+      const reportedCurrency = String(paymentEntity?.currency ?? "").toUpperCase();
+
+      if (!razorpayOrderId || !razorpayPaymentId || reportedCurrency !== "INR") {
+        res.status(400).json({ error: "Invalid captured payment payload" });
+        return;
+      }
 
       await db.transaction(async (tx) => {
-        // Find matching escrow payment
-        let [escrow] = await tx
+        const [escrow] = await tx
           .select()
           .from(escrow_payments)
           .where(eq(escrow_payments.razorpay_order_id, razorpayOrderId))
           .limit(1);
 
         if (escrow) {
+          const expectedAmountPaise = Math.round(parseFloat(escrow.total_amount) * 100);
+          if (reportedAmountPaise !== expectedAmountPaise) {
+            throw new Error("AMOUNT_MISMATCH");
+          }
+
           await tx
             .update(escrow_payments)
             .set({
@@ -125,15 +125,13 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
         }
       });
     } else if (event === "transfer.processed") {
-      // Milestone disbursement confirmed by Razorpay Route
       console.log(`[Webhook] Razorpay Route transfer confirmed for resource ${resourceId}`);
     } else if (event === "dispute.created") {
       const disputeEntity = payload?.dispute?.entity;
       const paymentId = disputeEntity?.payment_id;
-      const reason = disputeEntity?.reason_code || "Dispute created by buyer via Razorpay";
+      const reason = disputeEntity?.reason_code || "Dispute created via Razorpay";
 
       await db.transaction(async (tx) => {
-        // Find escrow payment linked to this payment ID
         const [escrow] = await tx
           .select()
           .from(escrow_payments)
@@ -141,27 +139,25 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
           .limit(1);
 
         if (escrow) {
-          // Freeze escrow: Set status to 'disputed'
           await tx
             .update(escrow_payments)
             .set({ status: "disputed" })
             .where(eq(escrow_payments.id, escrow.id));
 
-          // Freeze requirement
           await tx
             .update(requirements)
             .set({ status: "disputed" })
             .where(eq(requirements.id, escrow.requirement_id));
 
-          // Open dispute record
-          const [buyer] = await tx
+          const [reqRecord] = await tx
             .select()
-            .from(users)
+            .from(requirements)
+            .where(eq(requirements.id, escrow.requirement_id))
             .limit(1);
 
           await tx.insert(disputes).values({
             escrow_id: escrow.id,
-            opened_by: buyer ? buyer.id : escrow.requirement_id,
+            opened_by: reqRecord ? reqRecord.buyer_id : escrow.requirement_id,
             reason: `[Auto Razorpay Dispute] ${reason}`,
             evidence_urls: [],
             status: "open",
@@ -176,8 +172,12 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
       eventId,
     });
   } catch (err: any) {
+    if (err?.message === "AMOUNT_MISMATCH") {
+      res.status(400).json({ error: "Captured payment amount does not match persisted order total" });
+      return;
+    }
     console.error(`Error processing webhook event ${event}:`, err);
-    res.status(500).json({ error: "Failed to process webhook transaction", details: err?.message });
+    res.status(500).json({ error: "Failed to process webhook transaction" });
   }
 });
 

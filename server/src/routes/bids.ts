@@ -1,8 +1,14 @@
 import { Router, type IRouter } from "express";
 import { eq, and, desc, asc, avg, count, min } from "drizzle-orm";
-import { db, bidsTable, requirementsTable, usersTable, categoriesTable, reviewsTable, providerSubscriptionsTable } from "@omnibid/db";
+import { db, bidsTable, requirementsTable, usersTable, categoriesTable, reviewsTable, providerSubscriptionsTable, referralsTable } from "@omnibid/db";
 import { CreateBidBody, ListBidsQueryParams } from "@omnibid/api-zod";
-import { requireAuth, requireCompliance } from "../middlewares/auth";
+import { requireAuth, optionalAuth, requireCompliance } from "../middlewares/auth";
+import { isAdminIdentity, SlidingWindowRateLimiter } from "../lib/security.js";
+import {
+  analyzeRequirementAndHyderabadMarket,
+  generateAiBidRangeSuggestion,
+} from "../lib/bid-range-analyzer.js";
+import { classifyGeminiError, GEMINI_BID_SUGGESTION_MODEL } from "../lib/gemini.js";
 import { notifyUser } from "../lib/notifications";
 import { broadcastAuctionEvent, extendedAuctions } from "./auction.js";
 import { notifyOutbid } from "../services/push-notification.service.js";
@@ -13,8 +19,23 @@ import {
 import { recordRequirementActivity } from "../services/activity-log.service.js";
 import { broadcastDeal } from "../services/auto-broadcaster.js";
 import { SEEDED_AFFILIATE_OFFERS } from "./affiliate.js";
+import {
+  computeBoqTotals,
+  evaluateAutoExtension,
+  extractAuctionRules,
+  extractBoqItems,
+  extractBoqQuotesMap,
+  formatSealedBidderAlias,
+  validateMinDecrementRule,
+} from "../lib/auction-integrity.js";
 
 const router: IRouter = Router();
+
+const aiBidSuggestionLimiter = new SlidingWindowRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 20,
+  keyPrefix: "ai-bid-suggestion",
+});
 
 async function formatBid(b: typeof bidsTable.$inferSelect) {
   const [provider] = await db.select().from(usersTable).where(eq(usersTable.id, b.providerId));
@@ -48,14 +69,55 @@ async function formatBid(b: typeof bidsTable.$inferSelect) {
   };
 }
 
-router.get("/requirements/:requirementId/bids", async (req, res): Promise<void> => {
+router.get("/requirements/:requirementId/bids", optionalAuth, async (req, res): Promise<void> => {
   const requirementId = Array.isArray(req.params.requirementId) ? req.params.requirementId[0] : req.params.requirementId;
   const params = ListBidsQueryParams.safeParse(req.query);
   const sortBy = params.success ? params.data.sortBy : undefined;
 
+  const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
   const bids = await db.select().from(bidsTable).where(eq(bidsTable.requirementId, requirementId)).orderBy(desc(bidsTable.isHighlighted));
 
-  const formatted = await Promise.all(bids.map(formatBid));
+  const rules = extractAuctionRules(requirement?.customData);
+  const boqQuotesMap = extractBoqQuotesMap(requirement?.customData);
+  const isAuctionStillLive =
+    !!requirement &&
+    requirement.status === "open" &&
+    new Date(requirement.auctionEndsAt).getTime() > Date.now();
+  const isTwoEnvelope = requirement?.bidType === "two_envelope";
+  const isAdminUser = isAdminIdentity(req.user);
+
+  const aliasByProviderId = new Map<string, string>();
+  [...bids]
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+    .forEach((b) => {
+      if (!aliasByProviderId.has(b.providerId)) {
+        aliasByProviderId.set(b.providerId, formatSealedBidderAlias(aliasByProviderId.size));
+      }
+    });
+
+  const formatted = (await Promise.all(bids.map(formatBid))).map((item) => {
+    const isMyBid = req.user?.userId === item.providerId;
+    const isApproved = item.status === "envelope_a_approved" || item.status === "accepted";
+    const hideFinancial = isTwoEnvelope && !isMyBid && !isApproved && !isAdminUser;
+    const shouldMaskIdentity =
+      rules.sealedLiveIdentities && isAuctionStillLive && !isMyBid && !isAdminUser;
+
+    return {
+      ...item,
+      providerId: shouldMaskIdentity ? "" : item.providerId,
+      providerName: shouldMaskIdentity
+        ? (aliasByProviderId.get(item.providerId) ?? "Sealed Bidder")
+        : item.providerName,
+      providerCity: shouldMaskIdentity ? null : item.providerCity,
+      proofOfWork: shouldMaskIdentity ? null : item.proofOfWork,
+      portfolioUrl: shouldMaskIdentity ? null : item.portfolioUrl,
+      subcontractorName: shouldMaskIdentity ? null : item.subcontractorName,
+      bidAmount: hideFinancial ? 0 : item.bidAmount,
+      message: hideFinancial ? "Financial bid hidden until Envelope A approval" : item.message,
+      isIdentityMasked: shouldMaskIdentity,
+      boqQuotes: hideFinancial ? [] : (boqQuotesMap[item.id] ?? []),
+    };
+  });
 
   if (sortBy === "lowest_price") formatted.sort((a, b) => a.bidAmount - b.bidAmount);
   else if (sortBy === "highest_rating") formatted.sort((a, b) => (b.providerAvgRating ?? 0) - (a.providerAvgRating ?? 0));
@@ -93,9 +155,39 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
     return;
   }
 
+  // Extract buyer-configured auction integrity rules & BOQ line items
+  const auctionRules = extractAuctionRules(requirement.customData);
+  const boqItems = extractBoqItems(requirement.customData);
+
+  // Server-authoritative integer-paise BOQ total derivation when BOQ unit rates are provided
+  let effectiveBidAmount = parsed.data.bidAmount;
+  let validatedBoqQuotes: ReturnType<typeof computeBoqTotals>["quotes"] | null = null;
+  const rawBoqQuotes = (req.body as { boqQuotes?: Array<{ itemId?: string; unitRateInr?: number }> })?.boqQuotes;
+
+  if (boqItems.length > 0 && Array.isArray(rawBoqQuotes) && rawBoqQuotes.length > 0) {
+    const unitRateMap: Record<string, number> = {};
+    for (const q of rawBoqQuotes) {
+      if (q && typeof q.itemId === "string") {
+        unitRateMap[q.itemId] = Math.max(0, Number(q.unitRateInr) || 0);
+      }
+    }
+    const missingLine = boqItems.find((item) => !(unitRateMap[item.id] > 0));
+    if (missingLine) {
+      res.status(400).json({ error: `Enter a positive unit rate for BOQ item "${missingLine.description}".` });
+      return;
+    }
+    const computedBoq = computeBoqTotals(boqItems, unitRateMap);
+    if (computedBoq.grandTotalPaise <= 0) {
+      res.status(400).json({ error: "Calculated BOQ total must be greater than ₹0." });
+      return;
+    }
+    effectiveBidAmount = computedBoq.grandTotalInr;
+    validatedBoqQuotes = computedBoq.quotes;
+  }
+
   // Price floor check
   const [category] = await db.select().from(categoriesTable).where(eq(categoriesTable.id, requirement.categoryId));
-  if (category?.minBidFloor && parsed.data.bidAmount < Number(category.minBidFloor)) {
+  if (category?.minBidFloor && effectiveBidAmount < Number(category.minBidFloor)) {
     res.status(400).json({ error: `Bid amount is below the minimum floor of ₹${category.minBidFloor} for ${category.name}` });
     return;
   }
@@ -116,7 +208,7 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
   const hasEnvA = !!(parsed.data as { envelopeAUrl?: string }).envelopeAUrl;
   const bidStatus = isTwoEnvelope ? (hasEnvA ? "envelope_a_pending" : "active") : "active";
 
-  // Snapshot existing bids for L1 comparison and subscriber current-best-bid comparison
+  // Snapshot existing bids for L1 comparison, decrement rule check, and subscriber alerts
   const existingBidsSnapshot = await db
     .select({
       id: bidsTable.id,
@@ -130,10 +222,23 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
 
   const previousL1 = existingBidsSnapshot.find((b) => b.status === "active");
 
+  // Enforce buyer's Minimum Bid Decrement rule against current L1 (blocks ₹1 sniping spam)
+  if (bidStatus === "active" && previousL1) {
+    const decrementCheck = validateMinDecrementRule(
+      effectiveBidAmount,
+      Number(previousL1.bidAmount),
+      auctionRules
+    );
+    if (!decrementCheck.valid) {
+      res.status(400).json({ error: decrementCheck.error });
+      return;
+    }
+  }
+
   const [bid] = await db.insert(bidsTable).values({
     requirementId,
     providerId: req.user!.userId,
-    bidAmount: String(parsed.data.bidAmount),
+    bidAmount: String(effectiveBidAmount),
     message: parsed.data.message,
     proofOfWork: parsed.data.proofOfWork ?? null,
     portfolioUrl: parsed.data.portfolioUrl ?? null,
@@ -148,39 +253,81 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
     status: bidStatus as "active" | "envelope_a_pending",
   }).returning();
 
+  // Promote any referred contractor's referral status to converted upon initiating a bid
+  try {
+    const userReferrals = await db
+      .select()
+      .from(referralsTable)
+      .where(eq(referralsTable.refereeId, req.user!.userId));
+    for (const refRow of userReferrals) {
+      if (refRow.status === "signed_up" || refRow.status === "clicked" || refRow.status === "pending") {
+        await db
+          .update(referralsTable)
+          .set({ status: "converted", convertedAt: refRow.convertedAt ?? new Date() })
+          .where(eq(referralsTable.id, refRow.id));
+      }
+    }
+  } catch {
+    // Non-blocking attribution promotion
+  }
+
+  // Persist server-computed BOQ line-item quotes on the requirement's customData
+  let nextCustomData =
+    requirement.customData && typeof requirement.customData === "object"
+      ? { ...(requirement.customData as Record<string, unknown>) }
+      : {};
+  let customDataMutated = false;
+
+  if (validatedBoqQuotes) {
+    const existingQuotesMap = extractBoqQuotesMap(nextCustomData);
+    existingQuotesMap[bid.id] = validatedBoqQuotes;
+    nextCustomData.__boqQuotes = existingQuotesMap;
+    customDataMutated = true;
+  }
+
   if (sub && sub.plan === "free") {
     await db.update(providerSubscriptionsTable).set({ bidsRemaining: sub.bidsRemaining - 1 }).where(eq(providerSubscriptionsTable.id, sub.id));
   }
 
   // Check if this new bid captures L1 position
-  const newBidAmount = parsed.data.bidAmount;
+  const newBidAmount = effectiveBidAmount;
   const isNewL1 = !previousL1 || newBidAmount < Number(previousL1.bidAmount);
 
   if (isNewL1) {
-    // 1. Anti-Sniping Timer Extension:
-    // When a new L1 bid arrives within 120 seconds of auctionEndsAt:
-    const now = Date.now();
-    const endsAtMs = new Date(requirement.auctionEndsAt).getTime();
-    const remainingSeconds = Math.floor((endsAtMs - now) / 1000);
+    // 1. Configurable Anti-Sniping Timer Extension (with durable max extension cap):
+    const extEval = evaluateAutoExtension({
+      nowMs: Date.now(),
+      auctionEndsAtMs: new Date(requirement.auctionEndsAt).getTime(),
+      rules: auctionRules,
+    });
 
-    if (remainingSeconds <= 120) {
-      const newEndsAt = new Date(now + 120 * 1000);
+    if (extEval.shouldExtend && extEval.newEndsAt) {
+      nextCustomData.__auctionRules = {
+        ...auctionRules,
+        autoExtensionsUsed: extEval.nextExtensionsUsed,
+      };
+      customDataMutated = true;
+
       await db
         .update(requirementsTable)
-        .set({ auctionEndsAt: newEndsAt })
+        .set({
+          auctionEndsAt: extEval.newEndsAt,
+          customData: nextCustomData,
+        })
         .where(eq(requirementsTable.id, requirementId));
 
       extendedAuctions.add(requirementId);
 
-      // Emit AUCTION_EXTENDED event via SSE stream
       broadcastAuctionEvent(requirementId, "AUCTION_EXTENDED", {
         requirementId,
-        newAuctionEndsAt: newEndsAt.toISOString(),
-        remainingSeconds: 120,
-        extendedBySeconds: 120,
+        newAuctionEndsAt: extEval.newEndsAt.toISOString(),
+        remainingSeconds: extEval.extendedBySeconds,
+        extendedBySeconds: extEval.extendedBySeconds,
+        autoExtensionsUsed: extEval.nextExtensionsUsed,
+        maxAutoExtensions: auctionRules.maxAutoExtensions,
         triggeredByBidId: bid.id,
         newL1Amount: newBidAmount,
-        reason: "Anti-sniping auto extension triggered within final 120 seconds",
+        reason: `Anti-sniping auto extension (+${extEval.extendedBySeconds}s) triggered within final ${auctionRules.autoExtendWindowSeconds}s`,
         timestamp: new Date().toISOString(),
       });
 
@@ -189,15 +336,28 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
         requirementId,
         category: "status",
         type: "auction_extended",
-        title: "Auction Deadline Extended (+120s)",
-        description: `Anti-sniping protection extended closing time after an L1 bid of ₹${Number(newBidAmount).toLocaleString("en-IN")} arrived in the final 2 minutes.`,
+        title: `Auction Deadline Extended (+${Math.round(extEval.extendedBySeconds / 60)}m)`,
+        description: `Anti-sniping protection extended closing time (extension #${extEval.nextExtensionsUsed}${auctionRules.maxAutoExtensions > 0 ? ` of ${auctionRules.maxAutoExtensions}` : ""}) after an L1 bid of ₹${Number(newBidAmount).toLocaleString("en-IN")}.`,
         actorName: "Anti-Sniping Guard",
         actorRole: "System",
         amountInr: Number(newBidAmount),
         statusFrom: "closing",
         statusTo: "extended",
       });
+    } else if (customDataMutated) {
+      await db
+        .update(requirementsTable)
+        .set({ customData: nextCustomData })
+        .where(eq(requirementsTable.id, requirementId));
     }
+  } else if (customDataMutated) {
+    await db
+      .update(requirementsTable)
+      .set({ customData: nextCustomData })
+      .where(eq(requirementsTable.id, requirementId));
+  }
+
+  if (isNewL1) {
 
     // 2. Trigger notifyOutbid to the previously leading contractor (unless already notified via requirement subscription)
     if (
@@ -394,5 +554,120 @@ router.get("/bids/my", requireAuth, async (req, res): Promise<void> => {
 
   res.json(results);
 });
+
+router.post(
+  "/requirements/:requirementId/ai-bid-suggestion",
+  requireAuth,
+  aiBidSuggestionLimiter.middleware(),
+  async (req, res): Promise<void> => {
+    const requirementId = Array.isArray(req.params.requirementId)
+      ? req.params.requirementId[0]
+      : req.params.requirementId;
+
+    try {
+      const [requirement] = await db
+        .select()
+        .from(requirementsTable)
+        .where(eq(requirementsTable.id, requirementId));
+
+      if (!requirement) {
+        res.status(404).json({ error: "Requirement not found" });
+        return;
+      }
+
+      const [reqBids, allRequirements, allBids, allCategories] = await Promise.all([
+        db
+          .select()
+          .from(bidsTable)
+          .where(eq(bidsTable.requirementId, requirementId)),
+        db.select().from(requirementsTable),
+        db.select().from(bidsTable),
+        db.select().from(categoriesTable),
+      ]);
+
+      const category =
+        allCategories.find((c) => c.id === requirement.categoryId) ?? null;
+
+      const snapshot = analyzeRequirementAndHyderabadMarket({
+        requirement: {
+          id: requirement.id,
+          title: requirement.title,
+          description: requirement.description,
+          categoryId: requirement.categoryId,
+          city: requirement.city,
+          state: requirement.state,
+          maxBudget: Number(requirement.maxBudget),
+          bidType: requirement.bidType,
+          customData: requirement.customData,
+        },
+        category: category
+          ? {
+              id: category.id,
+              name: category.name,
+              slug: category.slug,
+              priceFloor: category.priceFloor ? Number(category.priceFloor) : null,
+            }
+          : null,
+        requirementBids: reqBids.map((b) => ({
+          id: b.id,
+          requirementId: b.requirementId,
+          providerId: b.providerId,
+          bidAmount: Number(b.bidAmount),
+          status: b.status,
+          createdAt: b.createdAt,
+        })),
+        allRequirements: allRequirements.map((r) => ({
+          id: r.id,
+          title: r.title,
+          description: r.description,
+          categoryId: r.categoryId,
+          city: r.city,
+          state: r.state,
+          maxBudget: Number(r.maxBudget),
+          bidType: r.bidType,
+          customData: r.customData,
+        })),
+        allBids: allBids.map((b) => ({
+          id: b.id,
+          requirementId: b.requirementId,
+          providerId: b.providerId,
+          bidAmount: Number(b.bidAmount),
+          status: b.status,
+          createdAt: b.createdAt,
+        })),
+        allCategories: allCategories.map((c) => ({
+          id: c.id,
+          name: c.name,
+          slug: c.slug,
+          priceFloor: c.priceFloor ? Number(c.priceFloor) : null,
+        })),
+        requesterUserId: req.user!.userId,
+      });
+
+      const suggestion = await generateAiBidRangeSuggestion(snapshot);
+
+      res.json({
+        model: GEMINI_BID_SUGGESTION_MODEL,
+        generatedAt: new Date().toISOString(),
+        suggestion,
+        pastBids: snapshot.pastBids,
+        hyderabadMarket: snapshot.hyderabadMarket,
+        requirementSummary: {
+          maxBudgetInr: snapshot.requirement.maxBudgetInr,
+          priceFloorInr: snapshot.requirement.priceFloorInr,
+          categoryName: snapshot.requirement.categoryName,
+          city: snapshot.requirement.city,
+          state: snapshot.requirement.state,
+        },
+      });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.statusCode).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  }
+);
 
 export default router;

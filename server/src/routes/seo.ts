@@ -7,6 +7,19 @@ import { eq } from "drizzle-orm";
 const router: IRouter = Router();
 
 function getBaseUrl(req: Request): string {
+  const host = req.get("host") || "";
+  const forwardedHost = req.get("x-forwarded-host");
+  const isDirectLoopback =
+    !forwardedHost && /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host);
+
+  if (isDirectLoopback) {
+    const protocol =
+      req.protocol === "https" || req.get("x-forwarded-proto") === "https"
+        ? "https"
+        : "http";
+    return `${protocol}://${host}`;
+  }
+
   const envUrl =
     process.env.APP_URL ||
     process.env.RENDER_EXTERNAL_URL ||
@@ -16,13 +29,13 @@ function getBaseUrl(req: Request): string {
     return envUrl.replace(/\/$/, "");
   }
 
-  const host = req.get("host") || "omnibid.in";
+  const resolvedHost = host || "omnibid.in";
   const protocol =
     req.protocol === "https" || req.get("x-forwarded-proto") === "https"
       ? "https"
       : "http";
 
-  return `${protocol}://${host}`;
+  return `${protocol}://${resolvedHost}`;
 }
 
 function escapeXml(unsafe: string): string {
@@ -61,6 +74,7 @@ router.get("/robots.txt", (req: Request, res: Response): void => {
   const content = [
     "User-agent: *",
     "Allow: /",
+    "Allow: /hyderabad-civil-works",
     "Allow: /requirements",
     "Allow: /requirements/*",
     "Allow: /auction/*",
@@ -69,6 +83,8 @@ router.get("/robots.txt", (req: Request, res: Response): void => {
     "Allow: /categories",
     "Disallow: /admin/*",
     "Disallow: /admin",
+    "Disallow: /growth/*",
+    "Disallow: /growth",
     "Disallow: /api/*",
     "Disallow: /api",
     "",
@@ -97,7 +113,7 @@ router.get("/sitemap.xml", async (req: Request, res: Response): Promise<void> =>
     }
   };
 
-  // 1. Static Pages
+  // 1. Static Pages & Pilot Wedge Landing Page
   addEntry({
     loc: `${baseUrl}/`,
     lastmod: now,
@@ -105,7 +121,19 @@ router.get("/sitemap.xml", async (req: Request, res: Response): Promise<void> =>
     priority: 1.0,
   });
   addEntry({
+    loc: `${baseUrl}/hyderabad-civil-works`,
+    lastmod: now,
+    changefreq: "daily",
+    priority: 0.95,
+  });
+  addEntry({
     loc: `${baseUrl}/requirements`,
+    lastmod: now,
+    changefreq: "hourly",
+    priority: 0.9,
+  });
+  addEntry({
+    loc: `${baseUrl}/requirements?category=construction&city=Hyderabad`,
     lastmod: now,
     changefreq: "hourly",
     priority: 0.9,

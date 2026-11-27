@@ -1,12 +1,31 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { Server } from "http";
 import app from "../../server/src/app.js";
+import { signToken } from "../../server/src/middlewares/auth.js";
 
 describe("Phase A: HTTP Endpoints Integration", () => {
   let server: Server;
   let baseUrl: string;
+  let contractorToken: string;
+  let adminToken: string;
+  let previousAdminEmails: string | undefined;
 
   beforeAll(async () => {
+    previousAdminEmails = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = "admin@omnibid.admin";
+
+    contractorToken = signToken({
+      userId: "user-test-contractor-456",
+      email: "contractor456@omnibid.test",
+      role: "solo_provider",
+    });
+
+    adminToken = signToken({
+      userId: "00000000-0000-0000-0000-000000000100",
+      email: "admin@omnibid.admin",
+      role: "both",
+    });
+
     await new Promise<void>((resolve) => {
       server = app.listen(0, () => {
         const address = server.address();
@@ -19,6 +38,11 @@ describe("Phase A: HTTP Endpoints Integration", () => {
   });
 
   afterAll(async () => {
+    if (previousAdminEmails === undefined) {
+      delete process.env.ADMIN_EMAILS;
+    } else {
+      process.env.ADMIN_EMAILS = previousAdminEmails;
+    }
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
@@ -63,10 +87,24 @@ describe("Phase A: HTTP Endpoints Integration", () => {
     expect(data.contextualOffers.length).toBeGreaterThan(0);
   });
 
-  it("POST /api/push/subscribe registers client Web Push subscription", async () => {
-    const res = await fetch(`${baseUrl}/api/push/subscribe`, {
+  it("POST /api/push/subscribe registers client Web Push subscription for authenticated user", async () => {
+    const unauthRes = await fetch(`${baseUrl}/api/push/subscribe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        subscription: {
+          endpoint: "https://updates.push.services.mozilla.com/wpush/v2/test-endpoint-456",
+        },
+      }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const res = await fetch(`${baseUrl}/api/push/subscribe`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${contractorToken}`,
+      },
       body: JSON.stringify({
         userId: "user-test-contractor-456",
         subscription: {
@@ -85,8 +123,10 @@ describe("Phase A: HTTP Endpoints Integration", () => {
     expect(data.subscriptionId).toBeDefined();
     expect(data.userId).toBe("user-test-contractor-456");
 
-    // Verify subscription retrieval
-    const getRes = await fetch(`${baseUrl}/api/push/subscriptions/user-test-contractor-456`);
+    // Verify subscription retrieval with owner token
+    const getRes = await fetch(`${baseUrl}/api/push/subscriptions/user-test-contractor-456`, {
+      headers: { Authorization: `Bearer ${contractorToken}` },
+    });
     expect(getRes.status).toBe(200);
     const getData: any = await getRes.json();
     expect(getData.count).toBe(1);
@@ -94,7 +134,12 @@ describe("Phase A: HTTP Endpoints Integration", () => {
   });
 
   it("GET /api/broadcasts/recent returns last broadcasts for Admin Revenue Cockpit", async () => {
-    const res = await fetch(`${baseUrl}/api/broadcasts/recent?limit=10`);
+    const unauthRes = await fetch(`${baseUrl}/api/broadcasts/recent?limit=10`);
+    expect(unauthRes.status).toBe(401);
+
+    const res = await fetch(`${baseUrl}/api/broadcasts/recent?limit=10`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
     expect(res.status).toBe(200);
 
     const data: any = await res.json();
@@ -102,23 +147,35 @@ describe("Phase A: HTTP Endpoints Integration", () => {
     expect(Array.isArray(data.broadcasts)).toBe(true);
   });
 
-  it("POST /api/broadcasts/trigger executes simulated deal broadcast", async () => {
-    const res = await fetch(`${baseUrl}/api/broadcasts/trigger`, {
+  it("POST /api/broadcasts/trigger executes simulated deal broadcast for admin", async () => {
+    const payload = {
+      requirement: {
+        id: "req_trigger_test",
+        title: "20 MT TMT Bars in Hyderabad 500032",
+        categoryName: "Steel & Structural Metals",
+        city: "Hyderabad",
+        state: "Telangana",
+        maxBudget: 1200000,
+      },
+      l1Bid: {
+        bidAmount: 1150000,
+      },
+    };
+
+    const unauthRes = await fetch(`${baseUrl}/api/broadcasts/trigger`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        requirement: {
-          id: "req_trigger_test",
-          title: "20 MT TMT Bars in Hyderabad 500032",
-          categoryName: "Steel & Structural Metals",
-          city: "Hyderabad",
-          state: "Telangana",
-          maxBudget: 1200000,
-        },
-        l1Bid: {
-          bidAmount: 1150000,
-        },
-      }),
+      body: JSON.stringify(payload),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const res = await fetch(`${baseUrl}/api/broadcasts/trigger`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify(payload),
     });
 
     expect(res.status).toBe(200);

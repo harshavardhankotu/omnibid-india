@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
@@ -10,6 +11,12 @@ import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import {
+  captureUrlAttribution,
+  clearStoredAttribution,
+  readStoredAttribution,
+  type StoredAttribution,
+} from "@/lib/growth-marketing";
 import { Gavel, Loader2, ShoppingCart, Building2, UserCheck, Users2 } from "lucide-react";
 
 const schema = z.object({
@@ -64,6 +71,25 @@ export default function Register() {
   const { login } = useAuth();
   const { toast } = useToast();
   const registerMutation = useRegister();
+  const [attribution, setAttribution] = useState<StoredAttribution | null>(null);
+
+  useEffect(() => {
+    const captured = captureUrlAttribution();
+    if (captured) {
+      setAttribution(captured);
+      if (captured.refCode) {
+        const dedupeKey = `omnibid_ref_clicked_${captured.refCode.toUpperCase()}`;
+        if (!sessionStorage.getItem(dedupeKey)) {
+          sessionStorage.setItem(dedupeKey, "1");
+          fetch("/api/referrals/track-click", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ referralCode: captured.refCode }),
+          }).catch(() => {});
+        }
+      }
+    }
+  }, []);
 
   const form = useForm<FormData>({
     resolver: zodResolver(schema),
@@ -91,6 +117,30 @@ export default function Register() {
       {
         onSuccess: (res) => {
           login(res.token);
+          const attr = readStoredAttribution() || attribution;
+          if (attr && res.token) {
+            fetch("/api/growth/attribution", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${res.token}`,
+              },
+              body: JSON.stringify(attr),
+            }).catch(() => {});
+
+            if (attr.refCode) {
+              fetch("/api/referrals/convert", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${res.token}`,
+                },
+                body: JSON.stringify({ referralCode: attr.refCode }),
+              }).catch(() => {});
+            }
+            clearStoredAttribution();
+          }
+
           toast({ title: "Welcome to OmniBid!", description: "Your account has been created." });
           const role = res.user.role;
           if (role === "solo_provider" || role === "agency_provider" || role === "provider" || role === "both") {

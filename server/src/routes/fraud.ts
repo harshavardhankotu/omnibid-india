@@ -3,14 +3,10 @@ import { eq, count, gte, and, sql, desc } from "drizzle-orm";
 import {
   db, usersTable, bidsTable, fraudEventsTable, paymentsTable,
 } from "@omnibid/db";
-import { requireAuth } from "../middlewares/auth";
+import { requireAuth, requireAdmin } from "../middlewares/auth";
 import { z } from "zod";
 
 const router: IRouter = Router();
-
-function isAdmin(user: typeof usersTable.$inferSelect) {
-  return user.trustScore >= 100 || user.email.endsWith("@omnibid.admin");
-}
 
 // Compute fraud score from rules engine
 async function computeFraudScore(userId: string): Promise<number> {
@@ -85,10 +81,7 @@ router.get("/fraud/score", requireAuth, async (req, res): Promise<void> => {
 });
 
 // GET /fraud/events — admin: list fraud events
-router.get("/fraud/events", requireAuth, async (req, res): Promise<void> => {
-  const [me] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!me || !isAdmin(me)) { res.status(403).json({ error: "Admin only" }); return; }
-
+router.get("/fraud/events", requireAuth, requireAdmin, async (_req, res): Promise<void> => {
   const events = await db.select({
     id: fraudEventsTable.id,
     userId: fraudEventsTable.userId,
@@ -107,10 +100,7 @@ router.get("/fraud/events", requireAuth, async (req, res): Promise<void> => {
 });
 
 // POST /fraud/events — admin: manually flag a user
-router.post("/fraud/events", requireAuth, async (req, res): Promise<void> => {
-  const [me] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!me || !isAdmin(me)) { res.status(403).json({ error: "Admin only" }); return; }
-
+router.post("/fraud/events", requireAuth, requireAdmin, async (req, res): Promise<void> => {
   const parsed = z.object({
     userId: z.string().uuid(),
     eventType: z.string().min(1),
@@ -136,10 +126,7 @@ router.post("/fraud/events", requireAuth, async (req, res): Promise<void> => {
 });
 
 // PUT /fraud/events/:id/review — admin: clear or confirm a fraud event
-router.put("/fraud/events/:id/review", requireAuth, async (req, res): Promise<void> => {
-  const [me] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!me || !isAdmin(me)) { res.status(403).json({ error: "Admin only" }); return; }
-
+router.put("/fraud/events/:id/review", requireAuth, requireAdmin, async (req, res): Promise<void> => {
   const parsed = z.object({
     status: z.enum(["cleared", "confirmed", "under_review"]),
     reviewNote: z.string().optional(),
@@ -147,7 +134,7 @@ router.put("/fraud/events/:id/review", requireAuth, async (req, res): Promise<vo
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
   const [updated] = await db.update(fraudEventsTable)
-    .set({ status: parsed.data.status, reviewedBy: me.id, reviewNote: parsed.data.reviewNote, resolvedAt: ["cleared", "confirmed"].includes(parsed.data.status) ? new Date() : null })
+    .set({ status: parsed.data.status, reviewedBy: req.user!.userId, reviewNote: parsed.data.reviewNote, resolvedAt: ["cleared", "confirmed"].includes(parsed.data.status) ? new Date() : null })
     .where(eq(fraudEventsTable.id, String(req.params.id)))
     .returning();
 

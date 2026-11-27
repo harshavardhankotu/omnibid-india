@@ -4,27 +4,50 @@ import { eq } from "drizzle-orm";
 import { db, usersTable, providerSubscriptionsTable } from "@omnibid/db";
 import { RegisterBody, LoginBody } from "@omnibid/api-zod";
 import { requireAuth, signToken } from "../middlewares/auth";
+import { SlidingWindowRateLimiter } from "../lib/security.js";
 
 const router: IRouter = Router();
 
-router.post("/auth/register", async (req, res): Promise<void> => {
+const authRateLimiter = new SlidingWindowRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 25,
+  keyPrefix: "auth",
+});
+
+const ALLOWED_SELF_REGISTER_ROLES = new Set([
+  "buyer",
+  "provider",
+  "both",
+  "retail_buyer",
+  "enterprise_buyer",
+  "solo_provider",
+  "agency_provider",
+]);
+
+router.post("/auth/register", authRateLimiter.middleware(), async (req, res): Promise<void> => {
   const parsed = RegisterBody.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.message });
     return;
   }
   const { name, email, password, role, phone, city, state, pincode } = parsed.data;
+  const normalizedEmail = email.trim().toLowerCase();
 
-  const existing = await db.select().from(usersTable).where(eq(usersTable.email, email));
+  if (!ALLOWED_SELF_REGISTER_ROLES.has(role)) {
+    res.status(400).json({ error: "Invalid account role requested" });
+    return;
+  }
+
+  const existing = await db.select().from(usersTable).where(eq(usersTable.email, normalizedEmail));
   if (existing.length > 0) {
     res.status(409).json({ error: "Email already registered" });
     return;
   }
 
-  const passwordHash = await bcrypt.hash(password, 10);
+  const passwordHash = await bcrypt.hash(password, 12);
   const [user] = await db.insert(usersTable).values({
-    name,
-    email,
+    name: name.trim(),
+    email: normalizedEmail,
     phone: phone ?? null,
     passwordHash,
     role: role as "buyer" | "provider" | "both",
@@ -63,15 +86,16 @@ router.post("/auth/register", async (req, res): Promise<void> => {
   });
 });
 
-router.post("/auth/login", async (req, res): Promise<void> => {
+router.post("/auth/login", authRateLimiter.middleware(), async (req, res): Promise<void> => {
   const parsed = LoginBody.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.message });
     return;
   }
   const { email, password } = parsed.data;
+  const normalizedEmail = email.trim().toLowerCase();
 
-  const [user] = await db.select().from(usersTable).where(eq(usersTable.email, email));
+  const [user] = await db.select().from(usersTable).where(eq(usersTable.email, normalizedEmail));
   if (!user) {
     res.status(401).json({ error: "Invalid credentials" });
     return;

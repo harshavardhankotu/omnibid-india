@@ -4,15 +4,17 @@ import { db, complianceVaultTable, usersTable } from "@omnibid/db";
 import { requireAuth } from "../middlewares/auth";
 import { z } from "zod";
 import { supabase } from "../lib/storage";
+import { isSafeHttpUrl, sanitizeUploadFileName } from "../lib/security.js";
 
 const router: IRouter = Router();
 
 const UpsertComplianceBody = z.object({
-  panNumber: z.string().optional(),
-  gstNumber: z.string().optional(),
-  mcaRegistration: z.string().optional(),
-  insuranceUploadUrl: z.string().optional(),
-  aadhaarStatus: z.enum(["pending", "verified"]).optional(),
+  panNumber: z.string().max(20).optional(),
+  gstNumber: z.string().max(20).optional(),
+  mcaRegistration: z.string().max(64).optional(),
+  insuranceUploadUrl: z.string().max(2048).optional(),
+  // Clients may only submit or reset to pending; verified status is set server-side by review/official flow
+  aadhaarStatus: z.enum(["pending"]).optional(),
 });
 
 router.get("/compliance/my", requireAuth, async (req, res): Promise<void> => {
@@ -49,6 +51,11 @@ router.put("/compliance/my", requireAuth, async (req, res): Promise<void> => {
     return;
   }
 
+  if (parsed.data.insuranceUploadUrl && !isSafeHttpUrl(parsed.data.insuranceUploadUrl)) {
+    res.status(400).json({ error: "Invalid insurance upload URL. Must be a valid http or https URL." });
+    return;
+  }
+
   const [user] = await db.select().from(usersTable).where(eq(usersTable.id, userId));
   if (!user) {
     res.status(404).json({ error: "User not found" });
@@ -62,7 +69,10 @@ router.put("/compliance/my", requireAuth, async (req, res): Promise<void> => {
   }
 
   const updatePayload = {
-    ...parsed.data,
+    panNumber: parsed.data.panNumber,
+    gstNumber: parsed.data.gstNumber,
+    mcaRegistration: parsed.data.mcaRegistration,
+    insuranceUploadUrl: parsed.data.insuranceUploadUrl,
     updatedAt: new Date(),
   };
 
@@ -81,7 +91,7 @@ router.put("/compliance/my", requireAuth, async (req, res): Promise<void> => {
   } else {
     [vault] = await db
       .insert(complianceVaultTable)
-      .values({ userId, ...updatePayload })
+      .values({ userId, ...updatePayload, aadhaarStatus: "pending" })
       .returning();
   }
 
@@ -103,24 +113,23 @@ router.post("/compliance/signed-upload-url", requireAuth, async (req, res): Prom
   const userId = req.user!.userId;
   const { fileName } = req.body;
 
-  if (!fileName) {
-    res.status(400).json({ error: "fileName is required" });
+  const safeFileName = sanitizeUploadFileName(fileName);
+  if (!safeFileName) {
+    res.status(400).json({
+      error: "Invalid fileName. Allowed extensions: .pdf, .png, .jpg, .jpeg, .webp, .doc, .docx, .xls, .xlsx",
+    });
     return;
   }
 
   try {
     const bucket = "omnibid-vault";
-    const filePath = `compliance/${userId}/${Date.now()}_${fileName}`;
-    
+    const filePath = `compliance/${userId}/${Date.now()}_${safeFileName}`;
+
     const { data, error } = await supabase.storage.from(bucket).createSignedUploadUrl(filePath);
-    
-    if (error) {
-      // Fallback to a mock signed URL for sandbox/testing robustness when offline or bucket is not configured
-      const mockSignedUrl = `https://mock.supabase.co/storage/v1/object/upload/sign/${bucket}/${filePath}?token=mock_upload_token`;
-      res.json({
-        signedUrl: mockSignedUrl,
-        path: filePath,
-        token: "mock_upload_token"
+
+    if (error || !data) {
+      res.status(503).json({
+        error: "Document storage upload service is not configured or temporarily unavailable.",
       });
       return;
     }
@@ -130,8 +139,8 @@ router.post("/compliance/signed-upload-url", requireAuth, async (req, res): Prom
       path: filePath,
       token: data.token,
     });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch {
+    res.status(500).json({ error: "Failed to create signed upload URL" });
   }
 });
 

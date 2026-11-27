@@ -4,51 +4,78 @@ import { InvoiceService } from "../services/invoice.service.js";
 import { db } from "../db/connection.js";
 import { escrow_payments, requirements, bids, users } from "../db/schema.js";
 import { eq } from "drizzle-orm";
+import { requireAuth } from "../middlewares/auth";
+import { isAdminIdentity } from "../lib/security.js";
 
 const router: IRouter = Router();
 
 // POST /api/escrow/order
-router.post("/api/escrow/order", async (req, res) => {
+router.post("/api/escrow/order", requireAuth, async (req, res) => {
   try {
     const { requirementId, bidId } = req.body;
     if (!requirementId || !bidId) {
       return res.status(400).json({ error: "requirementId and bidId are required" });
     }
 
+    const [reqRecord] = await db.select().from(requirements).where(eq(requirements.id, requirementId)).limit(1);
+    if (!reqRecord) {
+      return res.status(404).json({ error: "Requirement not found" });
+    }
+    if (reqRecord.buyer_id !== req.user!.userId && !isAdminIdentity(req.user)) {
+      return res.status(403).json({ error: "Only the requirement buyer can create a payment order" });
+    }
+
     const orderData = await EscrowService.createEscrowOrder(requirementId, bidId);
     return res.status(200).json(orderData);
   } catch (error: any) {
-    return res.status(500).json({ error: error?.message || "Failed to create escrow order" });
+    return res.status(error?.statusCode || 500).json({ error: error?.message || "Failed to create payment order" });
   }
 });
 
 // POST /api/escrow/verify
-router.post("/api/escrow/verify", async (req, res) => {
+router.post("/api/escrow/verify", requireAuth, async (req, res) => {
   try {
     const { requirementId, bidId, razorpayOrderId, razorpayPaymentId, signature } = req.body;
-    if (!requirementId || !bidId || !razorpayOrderId || !signature) {
+    if (!requirementId || !bidId || !razorpayOrderId || !razorpayPaymentId || !signature) {
       return res.status(400).json({ error: "Missing required payment verification fields" });
+    }
+
+    const [reqRecord] = await db.select().from(requirements).where(eq(requirements.id, requirementId)).limit(1);
+    if (!reqRecord) {
+      return res.status(404).json({ error: "Requirement not found" });
+    }
+    if (reqRecord.buyer_id !== req.user!.userId && !isAdminIdentity(req.user)) {
+      return res.status(403).json({ error: "Only the requirement buyer can verify this payment" });
     }
 
     await EscrowService.verifyAndHoldEscrow({
       requirementId,
       bidId,
       razorpayOrderId,
-      razorpayPaymentId: razorpayPaymentId || `pay_mock_${Date.now()}`,
+      razorpayPaymentId,
       signature,
     });
 
-    return res.status(200).json({ status: "success", message: "Escrow funds held securely in vault" });
+    return res.status(200).json({ status: "success", message: "Payment signature verified and recorded" });
   } catch (error: any) {
-    return res.status(400).json({ error: error?.message || "Escrow signature verification failed" });
+    return res.status(error?.statusCode || 400).json({ error: error?.message || "Payment signature verification failed" });
   }
 });
 
 // POST /api/escrow/:escrowId/release
-router.post("/api/escrow/:escrowId/release", async (req, res) => {
+router.post("/api/escrow/:escrowId/release", requireAuth, async (req, res) => {
   try {
-    const { escrowId } = req.params;
+    const escrowId = Array.isArray(req.params.escrowId) ? req.params.escrowId[0] : req.params.escrowId;
     const { milestoneIndex = 1 } = req.body;
+
+    const [escrow] = await db.select().from(escrow_payments).where(eq(escrow_payments.id, escrowId)).limit(1);
+    if (!escrow) {
+      return res.status(404).json({ error: "Payment record not found" });
+    }
+    const [reqRecord] = await db.select().from(requirements).where(eq(requirements.id, escrow.requirement_id)).limit(1);
+    if (!reqRecord || (reqRecord.buyer_id !== req.user!.userId && !isAdminIdentity(req.user))) {
+      return res.status(403).json({ error: "Only the requirement buyer or admin can authorize milestone release" });
+    }
 
     const result = await EscrowService.releaseMilestoneDisbursement(escrowId, Number(milestoneIndex));
     return res.status(200).json(result);
@@ -56,25 +83,39 @@ router.post("/api/escrow/:escrowId/release", async (req, res) => {
     if (error.statusCode === 409) {
       return res.status(409).json({ error: error.message });
     }
-    return res.status(500).json({ error: error?.message || "Disbursement failed" });
+    return res.status(error?.statusCode || 500).json({ error: error?.message || "Disbursement failed" });
   }
 });
 
 // GET /api/escrow/:escrowId/invoice
-router.get("/api/escrow/:escrowId/invoice", async (req, res) => {
+router.get("/api/escrow/:escrowId/invoice", requireAuth, async (req, res) => {
   try {
-    const { escrowId } = req.params;
+    const escrowId = Array.isArray(req.params.escrowId) ? req.params.escrowId[0] : req.params.escrowId;
     const [escrow] = await db.select().from(escrow_payments).where(eq(escrow_payments.id, escrowId)).limit(1);
     if (!escrow) {
-      return res.status(404).json({ error: "Escrow payment not found" });
+      return res.status(404).json({ error: "Payment record not found" });
     }
 
     const [reqRecord] = await db.select().from(requirements).where(eq(requirements.id, escrow.requirement_id)).limit(1);
     const [bidRecord] = await db.select().from(bids).where(eq(bids.id, escrow.bid_id)).limit(1);
+    if (!reqRecord || !bidRecord) {
+      return res.status(404).json({ error: "Associated requirement or bid not found" });
+    }
+
+    const callerId = req.user!.userId;
+    const isParticipant =
+      callerId === reqRecord.buyer_id ||
+      callerId === bidRecord.provider_id ||
+      isAdminIdentity(req.user);
+
+    if (!isParticipant) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
     const [buyer] = await db.select().from(users).where(eq(users.id, reqRecord.buyer_id)).limit(1);
     const [provider] = await db.select().from(users).where(eq(users.id, bidRecord.provider_id)).limit(1);
 
-    const isInterState = (buyer?.city || "") !== (provider?.city || "");
+    const isInterState = Boolean(buyer?.city && provider?.city && buyer.city !== provider.city);
 
     InvoiceService.generateGSTInvoice(
       {
@@ -83,18 +124,18 @@ router.get("/api/escrow/:escrowId/invoice", async (req, res) => {
         sacCode: reqRecord.sector === "IT" ? "9983" : "9954",
         isInterState,
         buyer: {
-          name: buyer?.name || "Corporate Client",
-          city: buyer?.city || "Bengaluru",
-          state: "Karnataka",
-          pan: buyer?.pan_number || "AAACB1234K",
-          gstin: "29AAACB1234K1Z5",
+          name: buyer?.name || "Buyer",
+          city: buyer?.city || "Not specified",
+          state: "Not specified",
+          pan: buyer?.pan_number || "Not provided",
+          gstin: "Not provided",
         },
         provider: {
-          name: provider?.name || "Verified Contractor",
-          city: provider?.city || "Mumbai",
-          state: "Maharashtra",
-          pan: provider?.pan_number || "BBBCD5678L",
-          gstin: "27BBBCD5678L1Z2",
+          name: provider?.name || "Provider",
+          city: provider?.city || "Not specified",
+          state: "Not specified",
+          pan: provider?.pan_number || "Not provided",
+          gstin: "Not provided",
         },
         requirementTitle: reqRecord.title,
         baseAmount: parseFloat(bidRecord.bid_amount),
@@ -102,8 +143,8 @@ router.get("/api/escrow/:escrowId/invoice", async (req, res) => {
       },
       res
     );
-  } catch (error: any) {
-    return res.status(500).json({ error: error?.message || "Failed to generate GST invoice" });
+  } catch {
+    return res.status(500).json({ error: "Failed to generate GST invoice" });
   }
 });
 

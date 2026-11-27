@@ -36,6 +36,8 @@ import AdminDashboard from "@/pages/admin-dashboard";
 import AdminRevenue from "@/pages/admin-revenue";
 import MarketplacePage from "@/pages/marketplace";
 import EscrowCheckoutPage from "@/pages/escrow-checkout";
+import HyderabadCivilWorksPage from "@/pages/hyderabad-civil-works";
+import GrowthHub from "@/pages/growth-hub";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -100,6 +102,8 @@ function Router() {
       <Route path="/market" component={MarketIntelligence} />
       <Route path="/tracking/:requirementId" component={Tracking} />
       <Route path="/tracking" component={Tracking} />
+      <Route path="/hyderabad-civil-works" component={HyderabadCivilWorksPage} />
+      <Route path="/growth" component={GrowthHub} />
       <Route path="/auction/:requirementId" component={AdvancedAuction} />
       <Route component={NotFound} />
     </Switch>

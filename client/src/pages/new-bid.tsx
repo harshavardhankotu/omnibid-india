@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
@@ -22,9 +23,32 @@ import { useAuth } from "@/lib/auth";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import {
-  AlertTriangle, ExternalLink, FileText, IndianRupee, Loader2, Shield, Star, Truck, UserCheck, Users, Zap,
+  AlertTriangle,
+  Clock,
+  ExternalLink,
+  EyeOff,
+  FileSpreadsheet,
+  FileText,
+  IndianRupee,
+  Loader2,
+  Shield,
+  ShieldCheck,
+  Star,
+  Truck,
+  UserCheck,
+  Users,
+  Zap,
 } from "lucide-react";
 import { BidProfitCalculator } from "@/components/bid-profit-calculator";
+import { AiBidRangePanel } from "@/components/ai-bid-range-panel";
+import { AiPitchCopilot } from "@/components/ai-pitch-copilot";
+import {
+  computeBoqTotals,
+  computeRequiredDecrementPaise,
+  extractAuctionRules,
+  extractBoqItems,
+  validateMinDecrementRule,
+} from "@/lib/auction-integrity";
 
 const schema = z.object({
   bidAmount: z.number().min(1, "Enter a bid amount"),
@@ -89,15 +113,85 @@ export default function NewBid() {
   const bidAmount = form.watch("bidAmount");
   const isBackhaul = form.watch("isBackhaul");
 
+  const auctionRules = useMemo(() => extractAuctionRules(req?.customData), [req?.customData]);
+  const boqItems = useMemo(() => extractBoqItems(req?.customData), [req?.customData]);
+  const [boqRates, setBoqRates] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    if (boqItems.length === 0) return;
+    setBoqRates((prev) => {
+      const next: Record<string, number> = { ...prev };
+      let changed = false;
+      for (const item of boqItems) {
+        if (next[item.id] === undefined) {
+          next[item.id] = item.targetUnitRateInr && item.targetUnitRateInr > 0 ? item.targetUnitRateInr : 0;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [boqItems]);
+
+  const boqQuotePayload = useMemo(
+    () =>
+      boqItems.map((item) => ({
+        itemId: item.id,
+        unitRateInr: Number(boqRates[item.id]) || 0,
+      })),
+    [boqItems, boqRates]
+  );
+
+  const boqComputed = useMemo(
+    () => computeBoqTotals(boqItems, boqRates),
+    [boqItems, boqRates]
+  );
+
+  const hasIncompleteBoqRates =
+    boqItems.length > 0 && boqQuotePayload.some((q) => !Number.isFinite(q.unitRateInr) || q.unitRateInr <= 0);
+
+  useEffect(() => {
+    if (boqItems.length > 0 && boqComputed.grandTotalInr > 0) {
+      form.setValue("bidAmount", boqComputed.grandTotalInr, { shouldValidate: true });
+    }
+  }, [boqItems.length, boqComputed.grandTotalInr, form]);
+
   const priceFloor = req?.category && "priceFloor" in req.category ? (req.category as { priceFloor?: number | null }).priceFloor : null;
   const belowFloor = priceFloor && bidAmount > 0 && bidAmount < priceFloor;
 
+  const currentLowestBid = req?.lowestBid ?? null;
+  const decrementCheck = useMemo(
+    () => validateMinDecrementRule(Number(bidAmount) || 0, currentLowestBid, auctionRules),
+    [bidAmount, currentLowestBid, auctionRules]
+  );
+  const requiredDecrementInr = useMemo(() => {
+    if (!currentLowestBid || currentLowestBid <= 0) return 0;
+    return computeRequiredDecrementPaise(currentLowestBid, auctionRules) / 100;
+  }, [currentLowestBid, auctionRules]);
+
   const onSubmit = (data: FormData) => {
+    if (hasIncompleteBoqRates) {
+      toast({
+        title: "Complete all BOQ line items",
+        description: "Enter a positive unit rate for every BOQ line item before submitting.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    if (!decrementCheck.valid) {
+      toast({
+        title: "Bid violates minimum decrement rule",
+        description: decrementCheck.error,
+        variant: "destructive",
+      });
+      return;
+    }
+
     createBidMutation.mutate(
       {
         requirementId,
         data: {
-          bidAmount: data.bidAmount,
+          bidAmount: boqItems.length > 0 ? boqComputed.grandTotalInr : data.bidAmount,
           message: data.message,
           proofOfWork: data.proofOfWork || undefined,
           estimatedCompletion: data.estimatedCompletion,
@@ -107,6 +201,7 @@ export default function NewBid() {
           envelopeAUrl: data.envelopeAUrl || undefined,
           crewSizeOffered: data.crewSizeOffered || undefined,
           isBackhaul: data.isBackhaul,
+          ...(boqItems.length > 0 ? { boqQuotes: boqQuotePayload } : {}),
         } as Parameters<typeof createBidMutation.mutate>[0]["data"],
       },
       {
@@ -147,6 +242,48 @@ export default function NewBid() {
             <div className="mt-2 p-2.5 rounded-lg bg-violet-50 dark:bg-violet-950/20 border border-violet-200 dark:border-violet-800 text-xs text-violet-700 dark:text-violet-400">
               <FileText className="h-3.5 w-3.5 inline mr-1.5" />
               <strong>Two-Envelope RFP:</strong> Submit your technical portfolio (Envelope A) first. Your price is hidden until the buyer approves your technical bid.
+            </div>
+          )}
+
+          {(auctionRules.minBidDecrementInr > 0 ||
+            auctionRules.minBidDecrementPercent > 0 ||
+            auctionRules.autoExtendWindowSeconds > 0 ||
+            auctionRules.sealedLiveIdentities) && (
+            <div className="mt-2.5 p-3 rounded-lg border border-primary/25 bg-primary/5 text-xs space-y-1.5">
+              <div className="font-semibold text-foreground flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                Active Reverse Auction Rules
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+                {(auctionRules.minBidDecrementInr > 0 || auctionRules.minBidDecrementPercent > 0) && (
+                  <span>
+                    Min L1 Drop:{" "}
+                    <strong className="text-foreground tabular-nums">
+                      {requiredDecrementInr > 0
+                        ? `₹${requiredDecrementInr.toLocaleString("en-IN")} (beat ₹${currentLowestBid?.toLocaleString("en-IN")})`
+                        : [
+                            auctionRules.minBidDecrementInr > 0 ? `₹${auctionRules.minBidDecrementInr.toLocaleString("en-IN")}` : "",
+                            auctionRules.minBidDecrementPercent > 0 ? `${auctionRules.minBidDecrementPercent}%` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" or ")}
+                    </strong>
+                  </span>
+                )}
+                {auctionRules.autoExtendWindowSeconds > 0 && (
+                  <span className="inline-flex items-center gap-1">
+                    <Clock className="h-3 w-3 text-primary" />
+                    Anti-Snipe: +{Math.round(auctionRules.autoExtendBySeconds / 60)}m in final{" "}
+                    {Math.round(auctionRules.autoExtendWindowSeconds / 60)}m
+                  </span>
+                )}
+                {auctionRules.sealedLiveIdentities && (
+                  <span className="inline-flex items-center gap-1">
+                    <EyeOff className="h-3 w-3 text-primary" />
+                    Identities sealed while live
+                  </span>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -191,21 +328,110 @@ export default function NewBid() {
               </Card>
             )}
 
+            {/* Structured BOQ Line-Item Quote Table */}
+            {boqItems.length > 0 && (
+              <Card className="border-primary/30">
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-sm flex items-center gap-2">
+                    <FileSpreadsheet className="h-4 w-4 text-primary" />
+                    Structured BOQ — Quote Unit Rates
+                  </CardTitle>
+                  <p className="text-xs text-muted-foreground">
+                    Enter your unit rate for each line item. Your total bid is calculated automatically in exact paise and verified on the server.
+                  </p>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs border-collapse">
+                      <thead>
+                        <tr className="border-b border-border text-left text-muted-foreground">
+                          <th className="py-2 pr-2 font-medium">Item</th>
+                          <th className="py-2 px-2 font-medium text-right">Qty</th>
+                          <th className="py-2 px-2 font-medium text-right">Unit Rate (₹)</th>
+                          <th className="py-2 pl-2 font-medium text-right">Line Total</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {boqItems.map((item) => {
+                          const line = boqComputed.quotes.find((l) => l.itemId === item.id);
+                          return (
+                            <tr key={item.id} className="border-b border-border/60">
+                              <td className="py-2 pr-2">
+                                <div className="font-medium text-foreground">{item.description}</div>
+                                <div className="text-[10px] text-muted-foreground">{item.unit}</div>
+                              </td>
+                              <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                                {item.quantity} {item.unit}
+                              </td>
+                              <td className="py-2 px-2 text-right">
+                                <Input
+                                  type="number"
+                                  min={0}
+                                  step="any"
+                                  value={boqRates[item.id] ?? ""}
+                                  onChange={(e) =>
+                                    setBoqRates((prev) => ({
+                                      ...prev,
+                                      [item.id]: Math.max(0, Number(e.target.value) || 0),
+                                    }))
+                                  }
+                                  className="h-8 w-28 ml-auto text-right tabular-nums text-xs"
+                                  data-testid={`input-boq-rate-${item.id}`}
+                                />
+                              </td>
+                              <td className="py-2 pl-2 text-right font-semibold tabular-nums whitespace-nowrap">
+                                ₹{(line?.lineTotalInr ?? 0).toLocaleString("en-IN")}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="flex items-center justify-between pt-2 border-t border-border text-sm font-bold">
+                    <span>Computed BOQ Grand Total</span>
+                    <span className="text-primary tabular-nums">
+                      ₹{boqComputed.grandTotalInr.toLocaleString("en-IN")}
+                    </span>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+
+            {requirementId && (
+              <AiBidRangePanel
+                requirementId={requirementId}
+                isBoqAutoComputed={boqItems.length > 0}
+                currentBidAmount={Number(bidAmount) || 0}
+                onApplyBid={(amount) =>
+                  form.setValue("bidAmount", amount, {
+                    shouldValidate: true,
+                    shouldDirty: true,
+                  })
+                }
+              />
+            )}
+
             <Card>
               <CardHeader className="pb-3"><CardTitle className="text-sm">Your Offer</CardTitle></CardHeader>
               <CardContent className="space-y-4">
                 <FormField control={form.control} name="bidAmount" render={({ field }) => (
                   <FormItem>
                     <FormLabel>
-                      {isTwoEnvelope ? "Bid Amount (₹) — hidden until technical approved" : "Bid Amount (₹)"}
+                      {boqItems.length > 0
+                        ? "Total Bid Amount (₹) — Auto-computed from BOQ"
+                        : isTwoEnvelope
+                        ? "Bid Amount (₹) — hidden until technical approved"
+                        : "Bid Amount (₹)"}
                     </FormLabel>
                     <FormControl>
                       <div className="relative">
                         <IndianRupee className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                         <Input
                           type="number"
-                          className="pl-8"
+                          className={`pl-8 ${boqItems.length > 0 ? "bg-muted/60 font-semibold" : ""}`}
                           placeholder="5000"
+                          readOnly={boqItems.length > 0}
                           data-testid="input-bid-amount"
                           {...field}
                           onChange={(e) => field.onChange(Number(e.target.value))}
@@ -215,6 +441,7 @@ export default function NewBid() {
                     {req && field.value > 0 && (
                       <FormDescription>
                         {((field.value / req.maxBudget) * 100).toFixed(0)}% of buyer's max budget
+                        {currentLowestBid ? ` • Current L1: ₹${currentLowestBid.toLocaleString("en-IN")}` : ""}
                       </FormDescription>
                     )}
                     {belowFloor && (
@@ -222,6 +449,14 @@ export default function NewBid() {
                         <AlertTriangle className="h-3.5 w-3.5" />
                         <AlertDescription className="text-xs">
                           Bid is below the ₹{priceFloor?.toLocaleString("en-IN")} minimum floor for {req?.categoryName}. The server will reject this bid.
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    {!decrementCheck.valid && (
+                      <Alert variant="destructive" className="py-2 mt-1" data-testid="alert-min-decrement">
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                        <AlertDescription className="text-xs">
+                          {decrementCheck.error}
                         </AlertDescription>
                       </Alert>
                     )}
@@ -373,6 +608,21 @@ export default function NewBid() {
             <Card>
               <CardHeader className="pb-3"><CardTitle className="text-sm">Your Pitch</CardTitle></CardHeader>
               <CardContent className="space-y-4">
+                {requirementId && (
+                  <AiPitchCopilot
+                    requirementId={requirementId}
+                    quotedAmount={Number(bidAmount) || undefined}
+                    estimatedCompletion={form.watch("estimatedCompletion")}
+                    executorType={executorType}
+                    onApplyPitch={(pitch) =>
+                      form.setValue("message", pitch, {
+                        shouldValidate: true,
+                        shouldDirty: true,
+                      })
+                    }
+                  />
+                )}
+
                 <FormField control={form.control} name="message" render={({ field }) => (
                   <FormItem>
                     <FormLabel>Why should they choose you?</FormLabel>
@@ -438,7 +688,13 @@ export default function NewBid() {
               </div>
             )}
 
-            <Button type="submit" size="lg" className="w-full font-semibold" disabled={createBidMutation.isPending} data-testid="button-submit">
+            <Button
+              type="submit"
+              size="lg"
+              className="w-full font-semibold"
+              disabled={createBidMutation.isPending || !decrementCheck.valid || hasIncompleteBoqRates}
+              data-testid="button-submit"
+            >
               {createBidMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
               {isTwoEnvelope ? "Submit Technical Bid" : `Place Bid ${bidAmount > 0 ? `— ₹${Number(bidAmount).toLocaleString("en-IN")}` : ""}`}
             </Button>

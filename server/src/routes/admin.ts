@@ -4,20 +4,12 @@ import {
   db, usersTable, requirementsTable, bidsTable, categoriesTable,
   disputesTable, paymentsTable, analyticsEventsTable,
 } from "@omnibid/db";
-import { requireAuth } from "../middlewares/auth";
+import { requireAuth, requireAdmin } from "../middlewares/auth";
 import { z } from "zod";
 
 const router: IRouter = Router();
 
-// Admin-only guard (trust_score >= 100 as proxy for admin)
-function isAdmin(user: typeof usersTable.$inferSelect) {
-  return user.trustScore >= 100 || user.email.endsWith("@omnibid.admin");
-}
-
-router.get("/admin/stats", requireAuth, async (req, res): Promise<void> => {
-  const [me] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!me || !isAdmin(me)) { res.status(403).json({ error: "Admin only" }); return; }
-
+router.get("/admin/stats", requireAuth, requireAdmin, async (_req, res): Promise<void> => {
   const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
   const [users] = await db.select({ count: count(), verified: sql<number>`count(*) filter (where is_verified=true)` }).from(usersTable);
@@ -60,10 +52,7 @@ router.get("/admin/stats", requireAuth, async (req, res): Promise<void> => {
 });
 
 // Update category price floor
-router.put("/admin/categories/:id/floor", requireAuth, async (req, res): Promise<void> => {
-  const [me] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!me || !isAdmin(me)) { res.status(403).json({ error: "Admin only" }); return; }
-
+router.put("/admin/categories/:id/floor", requireAuth, requireAdmin, async (req, res): Promise<void> => {
   const parsed = z.object({ floor: z.number().min(0) }).safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
@@ -77,10 +66,7 @@ router.put("/admin/categories/:id/floor", requireAuth, async (req, res): Promise
 });
 
 // List all categories with stats for admin
-router.get("/admin/categories", requireAuth, async (req, res): Promise<void> => {
-  const [me] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!me || !isAdmin(me)) { res.status(403).json({ error: "Admin only" }); return; }
-
+router.get("/admin/categories", requireAuth, requireAdmin, async (_req, res): Promise<void> => {
   const cats = await db.select({
     id: categoriesTable.id,
     name: categoriesTable.name,
@@ -101,11 +87,8 @@ router.get("/admin/categories", requireAuth, async (req, res): Promise<void> => 
 });
 
 // Get all users (paginated)
-router.get("/admin/users", requireAuth, async (req, res): Promise<void> => {
-  const [me] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!me || !isAdmin(me)) { res.status(403).json({ error: "Admin only" }); return; }
-
-  const page = Number(req.query.page ?? 1);
+router.get("/admin/users", requireAuth, requireAdmin, async (req, res): Promise<void> => {
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
   const limit = 20;
   const offset = (page - 1) * limit;
 
@@ -128,10 +111,7 @@ router.get("/admin/users", requireAuth, async (req, res): Promise<void> => {
 });
 
 // Update user trust score / verification
-router.put("/admin/users/:id", requireAuth, async (req, res): Promise<void> => {
-  const [me] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!me || !isAdmin(me)) { res.status(403).json({ error: "Admin only" }); return; }
-
+router.put("/admin/users/:id", requireAuth, requireAdmin, async (req, res): Promise<void> => {
   const parsed = z.object({
     isVerified: z.boolean().optional(),
     trustScore: z.number().min(0).max(100).optional(),

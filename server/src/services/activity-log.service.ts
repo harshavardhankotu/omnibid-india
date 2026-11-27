@@ -1,4 +1,5 @@
 import { eq, asc } from "drizzle-orm";
+import { isAdminIdentity } from "../lib/security.js";
 import {
   db,
   requirementsTable,
@@ -118,8 +119,7 @@ export async function getRequirementActivityLog(
     .orderBy(asc(bidsTable.createdAt));
 
   const isTwoEnvelope = requirement.bidType === "two_envelope";
-  const isAdminViewer =
-    viewer?.role === "admin" || !!viewer?.email?.endsWith("@omnibid.admin");
+  const isAdminViewer = isAdminIdentity(viewer);
 
   let runningLowest: number | null = null;
 
