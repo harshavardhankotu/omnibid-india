@@ -5,13 +5,15 @@ import { useQuery } from "@tanstack/react-query";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { GovernmentTendersPanel } from "@/components/government-tenders-panel";
+import { SocialMediaInsightsWidget } from "@/components/social-media-insights-widget";
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
-  RadarChart, Radar, PolarGrid, PolarAngleAxis, PolarRadiusAxis,
 } from "recharts";
 import {
   TrendingUp, MapPin, Clock, Target, Eye, Users, BarChart3, Lightbulb,
-  Building2, AlertCircle,
+  Building2, AlertCircle, Landmark, MessageSquareText,
 } from "lucide-react";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
@@ -39,6 +41,7 @@ const saturationColors: Record<string, string> = {
 export default function MarketIntelligence() {
   const { user } = useAuth();
   const [selectedCategory, setSelectedCategory] = useState("all");
+  const [activeView, setActiveView] = useState<"all" | "govt" | "social" | "platform">("all");
 
   const isProvider = ["provider", "both", "solo_provider", "agency_provider"].includes(user?.role ?? "");
   const isBuyer = ["buyer", "both", "retail_buyer", "enterprise_buyer"].includes(user?.role ?? "");
@@ -64,10 +67,12 @@ export default function MarketIntelligence() {
               Market Intelligence
             </h1>
             <p className="text-muted-foreground text-sm mt-1">
-              {isProvider ? "Competitor data · Winning bid ranges · Best bidding windows" : "Supplier depth · Regional availability · Category trends"}
+              {isProvider
+                ? "Government civil tenders · Hyderabad social insights · Winning bid ranges"
+                : "Government civil tenders · Hyderabad social insights · Supplier depth"}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <Select value={selectedCategory} onValueChange={setSelectedCategory}>
               <SelectTrigger className="w-48">
                 <SelectValue placeholder="All categories" />
@@ -81,7 +86,33 @@ export default function MarketIntelligence() {
           </div>
         </div>
 
-        {isLoading ? (
+        <Tabs
+          value={activeView}
+          onValueChange={(val) => setActiveView(val as "all" | "govt" | "social" | "platform")}
+        >
+          <TabsList className="grid w-full sm:w-auto sm:inline-grid grid-cols-2 sm:grid-cols-4">
+            <TabsTrigger value="all">All Intelligence</TabsTrigger>
+            <TabsTrigger value="social" className="gap-1.5">
+              <MessageSquareText className="h-3.5 w-3.5" />
+              Social Insights
+            </TabsTrigger>
+            <TabsTrigger value="govt" className="gap-1.5">
+              <Landmark className="h-3.5 w-3.5" />
+              Govt Civil Tenders
+            </TabsTrigger>
+            <TabsTrigger value="platform">Platform Analytics</TabsTrigger>
+          </TabsList>
+        </Tabs>
+
+        {(activeView === "all" || activeView === "social") && (
+          <SocialMediaInsightsWidget enabled={!!user} />
+        )}
+
+        {(activeView === "all" || activeView === "govt") && (
+          <GovernmentTendersPanel enabled={!!user} />
+        )}
+
+        {(activeView === "all" || activeView === "platform") && (isLoading ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {[1, 2, 3, 4].map(i => <div key={i} className="h-48 bg-muted/40 rounded-xl animate-pulse" />)}
           </div>
@@ -323,7 +354,7 @@ export default function MarketIntelligence() {
               Competitor intelligence shows aggregated market data only. No individual bid amounts, identities, or sealed bids are revealed.
             </p>
           </>
-        )}
+        ))}
       </div>
     </Layout>
   );

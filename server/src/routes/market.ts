@@ -7,9 +7,56 @@ import {
 } from "@omnibid/db";
 import { requireAuth, optionalAuth } from "../middlewares/auth";
 import { predictMarketPrice } from "../services/price-predictor.service.js";
+import {
+  governmentTendersService,
+  type TenderRegionFocus,
+  type TenderSortOption,
+} from "../services/government-tenders.service.js";
+import { socialInsightsService } from "../services/social-insights.service.js";
+import { SlidingWindowRateLimiter } from "../lib/security.js";
+import { classifyGeminiError } from "../lib/gemini.js";
 import { z } from "zod";
 
 const router: IRouter = Router();
+
+const govTenderRefreshLimiter = new SlidingWindowRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 8,
+  keyPrefix: "gov-tenders-refresh",
+});
+
+const socialInsightsRefreshLimiter = new SlidingWindowRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 10,
+  keyPrefix: "social-insights-refresh",
+});
+
+const GovernmentTendersQuery = z.object({
+  search: z.string().max(120).optional(),
+  portal: z.string().max(80).optional(),
+  state: z.string().max(80).optional(),
+  workCategory: z.string().max(80).optional(),
+  minValueInr: z.coerce.number().min(0).optional(),
+  maxValueInr: z.coerce.number().min(0).optional(),
+  sortBy: z.enum(["newest", "value_desc", "closing_soon"]).optional(),
+});
+
+const GovernmentTendersRefreshBody = z.object({
+  regionFocus: z.enum(["all", "telangana", "south_india", "national"]).optional(),
+  focusKeywords: z.string().max(120).optional(),
+});
+
+const SocialInsightsQuery = z.object({
+  search: z.string().max(120).optional(),
+  channel: z.string().max(80).optional(),
+  corridor: z.string().max(80).optional(),
+  signalType: z.string().max(80).optional(),
+});
+
+const SocialInsightsRefreshBody = z.object({
+  mode: z.enum(["feeds", "ai_grounded"]).optional().default("feeds"),
+  focusCorridor: z.string().max(80).optional(),
+});
 
 const PROVIDER_ROLES = ["provider", "both", "solo_provider", "agency_provider"];
 const BUYER_ROLES = ["buyer", "both", "retail_buyer", "enterprise_buyer"];
@@ -428,5 +475,109 @@ router.get("/market/sustainability/:requirementId", requireAuth, async (req, res
         },
   });
 });
+
+// GET /market/government-tenders — filterable active civil work tender notifications from official govt portals
+router.get("/market/government-tenders", requireAuth, async (req, res): Promise<void> => {
+  const parsed = GovernmentTendersQuery.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid filter parameters" });
+    return;
+  }
+
+  // Ensure background search grounding kicks off automatically if still idle
+  if (governmentTendersService.getSyncState() === "idle") {
+    governmentTendersService.triggerBackgroundSync();
+  }
+
+  const q = parsed.data;
+  const snapshot = governmentTendersService.getSnapshot({
+    search: q.search,
+    portal: q.portal,
+    state: q.state,
+    workCategory: q.workCategory,
+    minValueInr: q.minValueInr,
+    maxValueInr: q.maxValueInr,
+    sortBy: q.sortBy as TenderSortOption | undefined,
+  });
+
+  res.json(snapshot);
+});
+
+// POST /market/government-tenders/refresh — trigger an on-demand search-grounded sync
+router.post(
+  "/market/government-tenders/refresh",
+  requireAuth,
+  govTenderRefreshLimiter.middleware(),
+  async (req, res): Promise<void> => {
+    const parsed = GovernmentTendersRefreshBody.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid refresh parameters" });
+      return;
+    }
+
+    try {
+      const snapshot = await governmentTendersService.refreshNow({
+        regionFocus: parsed.data.regionFocus as TenderRegionFocus | undefined,
+        focusKeywords: parsed.data.focusKeywords,
+      });
+      res.json(snapshot);
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.statusCode).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  }
+);
+
+// GET /market/social-insights — live Hyderabad infrastructure discussion trends from LinkedIn & civil engineering communities
+router.get("/market/social-insights", requireAuth, async (req, res): Promise<void> => {
+  const parsed = SocialInsightsQuery.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid filter parameters" });
+    return;
+  }
+
+  const snapshot = await socialInsightsService.getInsights({
+    search: parsed.data.search,
+    channel: parsed.data.channel,
+    corridor: parsed.data.corridor,
+    signalType: parsed.data.signalType,
+  });
+
+  res.json(snapshot);
+});
+
+// POST /market/social-insights/refresh — refresh live community feeds or run AI Search Grounding LinkedIn/group scan
+router.post(
+  "/market/social-insights/refresh",
+  requireAuth,
+  socialInsightsRefreshLimiter.middleware(),
+  async (req, res): Promise<void> => {
+    const parsed = SocialInsightsRefreshBody.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid refresh parameters" });
+      return;
+    }
+
+    if (parsed.data.mode === "feeds") {
+      const snapshot = await socialInsightsService.refreshLiveFeeds();
+      res.json(snapshot);
+      return;
+    }
+
+    try {
+      const snapshot = await socialInsightsService.runAiGroundedScan(parsed.data.focusCorridor);
+      res.json(snapshot);
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.statusCode).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  }
+);
 
 export default router;

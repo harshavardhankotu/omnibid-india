@@ -2,6 +2,7 @@ import app from "./app.js";
 import { logger } from "./lib/logger.js";
 import { autoBootstrap } from "./services/auto-bootstrap.js";
 import { ensureServerDbReady } from "./db/connection.js";
+import { governmentTendersService } from "./services/government-tenders.service.js";
 
 const envPort = process.env["PORT"];
 const rawPort = !envPort || envPort === "8080" ? "3000" : envPort;
@@ -33,6 +34,11 @@ async function startServer(): Promise<void> {
     }
 
     logger.info({ port }, "Server listening on 0.0.0.0");
+    governmentTendersService.startBackgroundPolling({
+      intervalMs: 2 * 60 * 60 * 1000,
+      startupDelayMs: 3000,
+      regionFocus: "all",
+    });
   });
 }
 
