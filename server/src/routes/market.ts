@@ -13,11 +13,132 @@ import {
   type TenderSortOption,
 } from "../services/government-tenders.service.js";
 import { socialInsightsService } from "../services/social-insights.service.js";
-import { SlidingWindowRateLimiter } from "../lib/security.js";
+import { isAdminIdentity, SlidingWindowRateLimiter } from "../lib/security.js";
 import { classifyGeminiError } from "../lib/gemini.js";
 import { z } from "zod";
 
 const router: IRouter = Router();
+
+function clampScore(value: number, minVal = 0, maxVal = 100): number {
+  if (!Number.isFinite(value)) return minVal;
+  return Math.max(minVal, Math.min(maxVal, Math.round(value)));
+}
+
+export interface VendorScoreInputs {
+  bidAmount: number;
+  maxBudget: number;
+  isVerified: boolean;
+  aadhaarVerified: boolean;
+  hasPan: boolean;
+  hasGst: boolean;
+  isEmpanelled: boolean;
+  trustScore: number;
+  omniScore: number;
+  avgRating: number | null;
+  reviewCount: number;
+  completedJobs: number;
+  disputesAgainst: number;
+  rankingMode: string;
+}
+
+export function computeCalibratedVendorScore(inputs: VendorScoreInputs) {
+  const {
+    bidAmount,
+    maxBudget,
+    isVerified,
+    aadhaarVerified,
+    hasPan,
+    hasGst,
+    isEmpanelled,
+    trustScore: rawTrust,
+    omniScore: rawOmni,
+    avgRating: rawAvgRating,
+    reviewCount,
+    completedJobs,
+    disputesAgainst,
+    rankingMode,
+  } = inputs;
+
+  const priceRatio = maxBudget > 0 ? bidAmount / maxBudget : 1;
+  // Strictly bounded [0, 100] score components
+  const priceScore = clampScore((1 - priceRatio) * 100 + 40);
+  const complianceScore = clampScore(
+    (isVerified ? 30 : 0) +
+      (aadhaarVerified ? 20 : 0) +
+      (hasPan ? 20 : 0) +
+      (hasGst ? 20 : 0) +
+      (isEmpanelled ? 10 : 0)
+  );
+  // Normalize trustScore (0-100) and omniScore (0-1000 -> 0-100) as a weighted blend strictly in [0, 100]
+  const normalizedTrust = clampScore(rawTrust);
+  const normalizedOmni = clampScore(rawOmni / 10);
+  const trustScore = clampScore(normalizedTrust * 0.6 + normalizedOmni * 0.4);
+
+  // Neutral prior (3.5/5) only when reviewCount === 0, flagged in confidence
+  const effectiveRating = reviewCount > 0 && rawAvgRating !== null ? Math.max(0, Math.min(5, rawAvgRating)) : 3.5;
+  const ratingScore = clampScore(effectiveRating * 20);
+  const completionScore = clampScore(completedJobs * 10);
+
+  // Dispute rate based on disputes raised AGAINST the provider (respondent), normalized over total jobs + disputes
+  const disputeDenominator = Math.max(completedJobs + disputesAgainst, 1);
+  const disputeRate = disputesAgainst > 0 ? Math.min(1, disputesAgainst / disputeDenominator) : 0;
+  const disputeScore = clampScore((1 - disputeRate) * 100);
+
+  const weights = {
+    balanced: { price: 0.25, compliance: 0.2, trust: 0.15, rating: 0.2, completion: 0.15, dispute: 0.05 },
+    lowest_cost: { price: 0.55, compliance: 0.15, trust: 0.1, rating: 0.1, completion: 0.05, dispute: 0.05 },
+    best_compliance: { price: 0.1, compliance: 0.4, trust: 0.2, rating: 0.1, completion: 0.1, dispute: 0.1 },
+    fastest_start: { price: 0.2, compliance: 0.15, trust: 0.15, rating: 0.15, completion: 0.25, dispute: 0.1 },
+    best_price: { price: 0.5, compliance: 0.1, trust: 0.15, rating: 0.15, completion: 0.05, dispute: 0.05 },
+  };
+
+  const w = weights[rankingMode as keyof typeof weights] ?? weights.balanced;
+  const totalScore = clampScore(
+    priceScore * w.price +
+      complianceScore * w.compliance +
+      trustScore * w.trust +
+      ratingScore * w.rating +
+      completionScore * w.completion +
+      disputeScore * w.dispute
+  );
+
+  // Evidence-backed confidence indicator so sparse vendor history is transparent to buyers
+  let confidence: "high" | "medium" | "low" = "low";
+  let confidenceNote = "Limited platform history — verify credentials and references before awarding.";
+  if (completedJobs >= 5 && reviewCount >= 3) {
+    confidence = "high";
+    confidenceNote = `Based on ${completedJobs} completed jobs and ${reviewCount} verified reviews.`;
+  } else if (completedJobs >= 2 || reviewCount >= 1) {
+    confidence = "medium";
+    confidenceNote = `Moderate history (${completedJobs} completed jobs, ${reviewCount} reviews).`;
+  }
+
+  return {
+    totalScore,
+    effectiveRating: Number(effectiveRating.toFixed(1)),
+    disputeRate: Number((disputeRate * 100).toFixed(1)),
+    scoreBreakdown: {
+      priceScore,
+      complianceScore,
+      trustScore,
+      ratingScore,
+      completionScore,
+      disputeScore,
+    },
+    confidence,
+    confidenceNote,
+    evidence: {
+      completedJobs,
+      reviewCount,
+      disputesAgainst,
+      isVerified,
+      aadhaarVerified,
+      hasPan,
+      hasGst,
+      isEmpanelled,
+    },
+  };
+}
 
 const govTenderRefreshLimiter = new SlidingWindowRateLimiter({
   windowMs: 10 * 60 * 1000,
@@ -214,18 +335,25 @@ router.get("/market/intelligence", requireAuth, async (req, res): Promise<void> 
   });
 });
 
-// GET /market/vendor-ranking/:requirementId — AI vendor ranking for buyers/admin
+// GET /market/vendor-ranking/:requirementId — AI vendor ranking strictly for requirement buyer or admin
 router.get("/market/vendor-ranking/:requirementId", requireAuth, async (req, res): Promise<void> => {
   const [user] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
   if (!user) { res.status(404).json({ error: "Not found" }); return; }
 
-  const rankingMode = (req.query.mode as string) ?? user.role === "enterprise_buyer"
-    ? (req.query.mode as string ?? "balanced")
-    : "best_price";
-
   const reqId = String(req.params.requirementId);
   const [req_] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, reqId));
   if (!req_) { res.status(404).json({ error: "Requirement not found" }); return; }
+
+  // Sealed-bid protection: only the owning buyer or a platform admin may inspect vendor bid rankings & prices
+  if (req_.buyerId !== req.user!.userId && !isAdminIdentity(req.user)) {
+    res.status(403).json({
+      error: "Forbidden: Only the requirement buyer or platform admin can view vendor bid rankings.",
+    });
+    return;
+  }
+
+  const requestedMode = typeof req.query.mode === "string" && req.query.mode.trim() ? req.query.mode.trim() : undefined;
+  const rankingMode = requestedMode ?? (user.role === "enterprise_buyer" ? "balanced" : "best_price");
 
   // Get bids for this requirement
   const bids = await db.select({
@@ -252,50 +380,40 @@ router.get("/market/vendor-ranking/:requirementId", requireAuth, async (req, res
 
     const [revStats] = await db.select({ avg: avg(reviewsTable.rating), count: count() }).from(reviewsTable).where(eq(reviewsTable.revieweeId, providerId));
     const [payStats] = await db.select({ completed: count() }).from(paymentsTable).where(and(eq(paymentsTable.providerId, providerId), eq(paymentsTable.escrowStatus, "released")));
-    const [dispStats] = await db.select({ count: count() }).from(disputesTable).where(eq(disputesTable.raisedById, providerId));
+    // Count disputes raised AGAINST this provider (respondent), not disputes they raised
+    const [dispStats] = await db.select({ count: count() }).from(disputesTable).where(eq(disputesTable.respondentId, providerId));
     const [complianceRec] = await db.select().from(complianceVaultTable).where(eq(complianceVaultTable.userId, providerId));
 
     const completedJobs = Number(payStats?.completed ?? 0);
-    const avgRating = Number(revStats?.avg ?? 3.5);
-    const disputeCount = Number(dispStats?.count ?? 0);
-    const disputeRate = completedJobs > 0 ? disputeCount / completedJobs : 0;
+    const reviewCount = Number(revStats?.count ?? 0);
+    const rawAvgRating = revStats?.avg !== null && revStats?.avg !== undefined ? Number(revStats.avg) : null;
+    const disputesAgainst = Number(dispStats?.count ?? 0);
     const bidAmount = Number(providerBid.bidAmount);
     const maxBudget = Number(req_.maxBudget);
-    const priceRatio = maxBudget > 0 ? bidAmount / maxBudget : 1;
 
-    // Score components (0-100 each)
-    const priceScore = Math.round((1 - priceRatio) * 100 + 40); // lower price = higher price score
-    const complianceScore = Math.round(
-      (provider.isVerified ? 30 : 0) +
-      (provider.aadhaarVerified ? 20 : 0) +
-      (complianceRec?.panNumber ? 20 : 0) +
-      (complianceRec?.gstNumber ? 20 : 0) +
-      (complianceRec?.isEmpanelled ? 10 : 0)
-    );
-    const trustScore = Math.round(provider.trustScore * 1.0 + (provider.omniScore / 10));
-    const ratingScore = Math.round(avgRating * 20); // 5 stars → 100
-    const completionScore = Math.min(completedJobs * 10, 100);
-    const disputeScore = Math.round((1 - Math.min(disputeRate, 1)) * 100);
+    const calibrated = computeCalibratedVendorScore({
+      bidAmount,
+      maxBudget,
+      isVerified: Boolean(provider.isVerified),
+      aadhaarVerified: Boolean(provider.aadhaarVerified),
+      hasPan: Boolean(complianceRec?.panNumber),
+      hasGst: Boolean(complianceRec?.gstNumber),
+      isEmpanelled: Boolean(complianceRec?.isEmpanelled),
+      trustScore: Number(provider.trustScore ?? 50),
+      omniScore: Number(provider.omniScore ?? 500),
+      avgRating: rawAvgRating,
+      reviewCount,
+      completedJobs,
+      disputesAgainst,
+      rankingMode,
+    });
 
-    // Weighted ranking by mode
-    const weights = {
-      balanced: { price: 0.25, compliance: 0.2, trust: 0.15, rating: 0.2, completion: 0.15, dispute: 0.05 },
-      lowest_cost: { price: 0.55, compliance: 0.15, trust: 0.1, rating: 0.1, completion: 0.05, dispute: 0.05 },
-      best_compliance: { price: 0.1, compliance: 0.4, trust: 0.2, rating: 0.1, completion: 0.1, dispute: 0.1 },
-      fastest_start: { price: 0.2, compliance: 0.15, trust: 0.15, rating: 0.15, completion: 0.25, dispute: 0.1 },
-      best_price: { price: 0.5, compliance: 0.1, trust: 0.15, rating: 0.15, completion: 0.05, dispute: 0.05 },
-    };
-
-    const w = weights[rankingMode as keyof typeof weights] ?? weights.balanced;
-    const totalScore = Math.round(
-      priceScore * w.price + complianceScore * w.compliance + trustScore * w.trust +
-      ratingScore * w.rating + completionScore * w.completion + disputeScore * w.dispute
-    );
+    const { totalScore, scoreBreakdown } = calibrated;
 
     // Buyer-facing label (simplified for retail_buyer)
     const retailLabels = totalScore >= 75 ? "Trusted Choice"
-      : priceScore >= 70 ? "Best Price"
-        : completionScore >= 80 ? "Fastest Available"
+      : scoreBreakdown.priceScore >= 70 ? "Best Price"
+        : scoreBreakdown.completionScore >= 80 ? "Fastest Available"
           : "Nearby Best Match";
 
     const enterpriseLabel = rankingMode === "lowest_cost" ? "Lowest Cost"
@@ -311,10 +429,14 @@ router.get("/market/vendor-ranking/:requirementId", requireAuth, async (req, res
       estimatedCompletion: providerBid.estimatedCompletion,
       rankingScore: totalScore,
       label: user.role === "retail_buyer" ? retailLabels : enterpriseLabel,
-      scoreBreakdown: { priceScore, complianceScore, trustScore, ratingScore, completionScore, disputeScore },
+      scoreBreakdown,
+      confidence: calibrated.confidence,
+      confidenceNote: calibrated.confidenceNote,
+      evidence: calibrated.evidence,
+      disputeRatePct: calibrated.disputeRate,
       omniScore: provider.omniScore,
       isVerified: provider.isVerified,
-      avgRating: Number(avgRating.toFixed(1)),
+      avgRating: calibrated.effectiveRating,
       completedJobs,
       fraudScore: provider.fraudScore,
     };
@@ -339,7 +461,7 @@ router.get("/market/vendor-ranking/:requirementId", requireAuth, async (req, res
   res.json({ rankingMode, vendors: validRankings.map((r, i) => ({ ...r, rank: i + 1 })) });
 });
 
-// GET /market/post-auction/:requirementId — post-auction analysis
+// GET /market/post-auction/:requirementId — post-auction analysis (scoped to buyer, admin, or participating bidder)
 router.get("/market/post-auction/:requirementId", requireAuth, async (req, res): Promise<void> => {
   const [user] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
   if (!user) { res.status(404).json({ error: "Not found" }); return; }
@@ -358,27 +480,42 @@ router.get("/market/post-auction/:requirementId", requireAuth, async (req, res):
     rankingScore: bidsTable.rankingScore,
   }).from(bidsTable).where(eq(bidsTable.requirementId, reqId)).orderBy(sql`bid_amount asc`);
 
+  const isAdmin = isAdminIdentity(req.user);
+  const isOwnerBuyer = req_.buyerId === user.id;
+  const isBuyer = (BUYER_ROLES.includes(user.role) && isOwnerBuyer) || isOwnerBuyer;
+  const isProvider = PROVIDER_ROLES.includes(user.role);
+  const myBid = isProvider ? allBids.find(b => b.providerId === user.id) : null;
+
+  // Enforce participant access control so unrelated users cannot inspect private auction pricing
+  if (!isBuyer && !isAdmin && !myBid) {
+    res.status(403).json({
+      error: "Forbidden: Post-auction analysis is restricted to the requirement buyer, participating bidders, or platform admins.",
+    });
+    return;
+  }
+
+  // Sealed-bid privacy: while the auction is still 'open', never expose competitor aggregate prices to bidders
+  const canViewCompetitorPrices = isBuyer || isAdmin || req_.status !== "open";
+
   const maxBudget = Number(req_.maxBudget);
   const bidAmounts = allBids.map(b => Number(b.bidAmount));
   const winningBid = allBids.find(b => b.status === "accepted");
-  const winningAmount = winningBid ? Number(winningBid.bidAmount) : null;
-  const lowestBid = Math.min(...(bidAmounts.length > 0 ? bidAmounts : [0]));
-  const avgBid = bidAmounts.length > 0 ? bidAmounts.reduce((a, b) => a + b, 0) / bidAmounts.length : 0;
+  const winningAmount = canViewCompetitorPrices && winningBid ? Number(winningBid.bidAmount) : null;
+  const lowestBid = canViewCompetitorPrices ? Math.min(...(bidAmounts.length > 0 ? bidAmounts : [0])) : null;
+  const avgBid = canViewCompetitorPrices
+    ? (bidAmounts.length > 0 ? bidAmounts.reduce((a, b) => a + b, 0) / bidAmounts.length : 0)
+    : null;
   const timeToFirstBid = allBids.length > 0
     ? Math.round((allBids[0].createdAt.getTime() - req_.createdAt.getTime()) / (1000 * 60))
     : null;
 
-  const isBuyer = BUYER_ROLES.includes(user.role) && req_.buyerId === user.id;
-  const isProvider = PROVIDER_ROLES.includes(user.role);
-  const myBid = isProvider ? allBids.find(b => b.providerId === user.id) : null;
-
-  const buyerAnalysis = isBuyer ? {
+  const buyerAnalysis = isBuyer || isAdmin ? {
     savingsAmount: winningAmount ? maxBudget - winningAmount : null,
     savingsPercent: winningAmount ? Math.round(((maxBudget - winningAmount) / maxBudget) * 100) : null,
     timeToFirstBidMinutes: timeToFirstBid,
     totalBidsReceived: allBids.length,
-    lowestBid,
-    avgBid: Math.round(avgBid),
+    lowestBid: lowestBid ?? 0,
+    avgBid: Math.round(avgBid ?? 0),
     budgetUtilizationPercent: winningAmount ? Math.round((winningAmount / maxBudget) * 100) : null,
     completionConfidence: winningAmount && winningAmount < maxBudget * 0.9 ? "high" : "moderate",
     competitionLevel: allBids.length >= 5 ? "high" : allBids.length >= 3 ? "medium" : "low",
@@ -392,25 +529,29 @@ router.get("/market/post-auction/:requirementId", requireAuth, async (req, res):
   const providerAnalysis = myBid ? {
     myBidAmount: Number(myBid.bidAmount),
     myBidStatus: myBid.status,
-    myRank: allBids.findIndex(b => b.id === myBid.id) + 1,
+    myRank: canViewCompetitorPrices ? allBids.findIndex(b => b.id === myBid.id) + 1 : null,
     totalBidders: allBids.length,
-    lowestBid,
-    avgBid: Math.round(avgBid),
-    pricingGap: Number(myBid.bidAmount) - lowestBid,
-    pricingGapPercent: lowestBid > 0 ? Math.round(((Number(myBid.bidAmount) - lowestBid) / lowestBid) * 100) : 0,
+    lowestBid: canViewCompetitorPrices ? lowestBid : null,
+    avgBid: canViewCompetitorPrices && avgBid !== null ? Math.round(avgBid) : null,
+    pricingGap: canViewCompetitorPrices && lowestBid !== null ? Number(myBid.bidAmount) - lowestBid : null,
+    pricingGapPercent: canViewCompetitorPrices && lowestBid && lowestBid > 0
+      ? Math.round(((Number(myBid.bidAmount) - lowestBid) / lowestBid) * 100)
+      : null,
     winLoss: myBid.status === "accepted" ? "won" : allBids.length > 0 && winningBid ? "lost" : "pending",
     winReason: myBid.status === "accepted"
       ? "Best combination of price, compliance, and trust score"
       : null,
-    lossReason: myBid.status !== "accepted" && winningBid
+    lossReason: canViewCompetitorPrices && myBid.status !== "accepted" && winningBid && lowestBid !== null
       ? Number(myBid.bidAmount) > lowestBid * 1.15
         ? "Bid was above market rate by >15%"
         : "Competitor had stronger compliance/trust profile"
       : null,
-    recommendations: [
-      Number(myBid.bidAmount) > avgBid ? "Your bid was above average — consider competitive pricing next time" : null,
-      myBid.status === "active" ? "Bid still active — follow up or send a revised proposal" : null,
-    ].filter(Boolean),
+    recommendations: canViewCompetitorPrices && avgBid !== null
+      ? [
+          Number(myBid.bidAmount) > avgBid ? "Your bid was above average — consider competitive pricing next time" : null,
+          myBid.status === "active" ? "Bid still active — follow up or send a revised proposal" : null,
+        ].filter(Boolean)
+      : ["Auction is still open — competitor prices remain sealed until award."],
   } : null;
 
   const enterpriseAnalysis = user.role === "enterprise_buyer" && req_.buyerId === user.id ? {
@@ -420,7 +561,7 @@ router.get("/market/post-auction/:requirementId", requireAuth, async (req, res):
       priceSpread: lowestBid && avgBid ? "Rs." + lowestBid.toLocaleString("en-IN") + " to Rs." + Math.max(...bidAmounts).toLocaleString("en-IN") : null,
       awardEfficiency: winningAmount && maxBudget ? `${Math.round((winningAmount / maxBudget) * 100)}% of ceiling` : null,
     },
-    rateByCategory: [{ category: "This Requirement", avgRate: Math.round(avgBid), floorRate: lowestBid }],
+    rateByCategory: [{ category: "This Requirement", avgRate: Math.round(avgBid ?? 0), floorRate: lowestBid ?? 0 }],
     sourcingHealth: allBids.length >= 3 ? "healthy" : "needs_attention",
   } : null;
 
@@ -431,8 +572,9 @@ router.get("/market/post-auction/:requirementId", requireAuth, async (req, res):
     maxBudget,
     auctionEndedAt: req_.auctionEndsAt.toISOString(),
     totalBids: allBids.length,
+    sealedUntilAward: !canViewCompetitorPrices,
     lowestBid,
-    avgBid: Math.round(avgBid),
+    avgBid: avgBid !== null ? Math.round(avgBid) : null,
     winningBid: winningAmount,
     buyerAnalysis,
     providerAnalysis,

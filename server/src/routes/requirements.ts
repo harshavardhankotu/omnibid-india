@@ -552,11 +552,11 @@ router.post("/requirements/:id/accept-bid", requireAuth, async (req, res): Promi
     .returning();
 
   if (!existingPayment) {
-    // Integer-paise calculation (2% platform fee, 2% estimated TDS above ₹30,000 — NEEDS PROFESSIONAL REVIEW)
+    // Integer-paise calculation (buyer pays bid + 2% platform fee; contractor receives bid minus estimated TDS above ₹30,000 — NEEDS PROFESSIONAL REVIEW)
     const totalPaise = Math.round(Number(bid.bidAmount) * 100);
     const platformFeePaise = Number((BigInt(totalPaise) * 200n + 5000n) / 10000n);
     const tdsPaise = totalPaise > 3_000_000 ? Number((BigInt(totalPaise) * 200n + 5000n) / 10000n) : 0;
-    const netToProviderPaise = Math.max(0, totalPaise - platformFeePaise - tdsPaise);
+    const netToProviderPaise = Math.max(0, totalPaise - tdsPaise);
 
     await db.insert(paymentsTable).values({
       requirementId: id,
@@ -604,6 +604,14 @@ router.get("/requirements/:id/smart-match", requireAuth, async (req, res): Promi
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, id));
   if (!requirement) {
     res.status(404).json({ error: "Requirement not found" });
+    return;
+  }
+
+  // Sealed-bid protection: only the requirement buyer or platform admin may run Smart Match across competitor bids
+  if (requirement.buyerId !== req.user!.userId && !isAdminIdentity(req.user)) {
+    res.status(403).json({
+      error: "Forbidden: Only the requirement buyer or platform admin can run Smart Match on active bids.",
+    });
     return;
   }
 

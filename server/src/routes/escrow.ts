@@ -66,7 +66,11 @@ router.post("/api/escrow/verify", requireAuth, async (req, res) => {
 router.post("/api/escrow/:escrowId/release", requireAuth, async (req, res) => {
   try {
     const escrowId = Array.isArray(req.params.escrowId) ? req.params.escrowId[0] : req.params.escrowId;
-    const { milestoneIndex = 1 } = req.body;
+    const rawMilestone = req.body?.milestoneIndex ?? 1;
+    const milestoneIndex = Number(rawMilestone);
+    if (!Number.isInteger(milestoneIndex) || milestoneIndex < 1) {
+      return res.status(400).json({ error: "milestoneIndex must be a positive integer starting at 1" });
+    }
 
     const [escrow] = await db.select().from(escrow_payments).where(eq(escrow_payments.id, escrowId)).limit(1);
     if (!escrow) {
@@ -77,7 +81,7 @@ router.post("/api/escrow/:escrowId/release", requireAuth, async (req, res) => {
       return res.status(403).json({ error: "Only the requirement buyer or admin can authorize milestone release" });
     }
 
-    const result = await EscrowService.releaseMilestoneDisbursement(escrowId, Number(milestoneIndex));
+    const result = await EscrowService.releaseMilestoneDisbursement(escrowId, milestoneIndex);
     return res.status(200).json(result);
   } catch (error: any) {
     if (error.statusCode === 409) {

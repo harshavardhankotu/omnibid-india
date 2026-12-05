@@ -1,8 +1,10 @@
 import { Router, type IRouter } from "express";
-import { eq, or, and, desc, gte, like } from "drizzle-orm";
+import { eq, or, and, desc } from "drizzle-orm";
 import { db, disputesTable, requirementsTable, bidsTable, usersTable, paymentsTable } from "@omnibid/db";
 import { requireAuth } from "../middlewares/auth";
 import { notifyUser } from "../lib/notifications";
+import { isAdminIdentity } from "../lib/security.js";
+import { syncUnifiedEscrowStatus } from "../services/escrow.service.js";
 import { z } from "zod";
 
 const router: IRouter = Router();
@@ -23,12 +25,28 @@ const RespondDisputeBody = z.object({
 const ResolveDisputeBody = z.object({
   resolution: z.enum(["buyer_wins", "provider_wins", "mutual"]),
   resolutionNote: z.string().min(5),
+  settlementAction: z.enum(["release_to_escrow", "refund_buyer"]).optional(),
 });
+
+interface PendingMutualProposal {
+  proposedById: string;
+  resolutionNote: string;
+  settlementAction: "release_to_escrow" | "refund_buyer";
+  proposedAt: string;
+}
+
+// Tracks two-party consent for mutual settlements so no single participant can close a dispute unilaterally
+const mutualSettlementProposals = new Map<string, PendingMutualProposal>();
+
+export function resetDisputeProposalsForTests(): void {
+  mutualSettlementProposals.clear();
+}
 
 async function formatDispute(d: typeof disputesTable.$inferSelect) {
   const [raisedBy] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, d.raisedById));
   const [respondent] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, d.respondentId));
   const [req] = await db.select({ title: requirementsTable.title }).from(requirementsTable).where(eq(requirementsTable.id, d.requirementId));
+  const pendingProposal = mutualSettlementProposals.get(d.id) ?? null;
   return {
     id: d.id,
     requirementId: d.requirementId,
@@ -48,11 +66,22 @@ async function formatDispute(d: typeof disputesTable.$inferSelect) {
     resolutionNote: d.resolutionNote,
     resolvedAt: d.resolvedAt?.toISOString() ?? null,
     createdAt: d.createdAt.toISOString(),
+    pendingMutualProposalBy: pendingProposal?.proposedById ?? null,
+    pendingMutualSettlementAction: pendingProposal?.settlementAction ?? null,
   };
 }
 
 router.get("/disputes", requireAuth, async (req, res): Promise<void> => {
   const userId = req.user!.userId;
+  if (isAdminIdentity(req.user)) {
+    const allDisputes = await db
+      .select()
+      .from(disputesTable)
+      .orderBy(desc(disputesTable.createdAt));
+    res.json(await Promise.all(allDisputes.map(formatDispute)));
+    return;
+  }
+
   const disputes = await db
     .select()
     .from(disputesTable)
@@ -94,6 +123,13 @@ router.post("/disputes", requireAuth, async (req, res): Promise<void> => {
     evidenceUrl: evidenceUrl ?? null,
   }).returning();
 
+  // Freeze both workspace paymentsTable and server escrow_payments whenever a dispute is opened
+  await syncUnifiedEscrowStatus({
+    requirementId,
+    escrowStatus: "disputed",
+    requirementStatus: "disputed",
+  });
+
   await notifyUser(respondentId, "dispute_raised", `A dispute has been raised: "${title}"`, { requirementId, disputeId: dispute.id });
 
   res.status(201).json(await formatDispute(dispute));
@@ -120,6 +156,13 @@ router.post("/disputes/:id/respond", requireAuth, async (req, res): Promise<void
   res.json(await formatDispute(updated));
 });
 
+/**
+ * POST /api/disputes/:id/resolve
+ * Enforces dispute governance:
+ * - Contested outcomes ('buyer_wins' / 'provider_wins') require platform administrator arbitration.
+ * - 'mutual' settlements require explicit confirmation from BOTH parties (or admin confirmation).
+ * - Final resolution atomically transitions linked escrow/payment & requirement state across both tables.
+ */
 router.post("/disputes/:id/resolve", requireAuth, async (req, res): Promise<void> => {
   const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
   const parsed = ResolveDisputeBody.safeParse(req.body);
@@ -128,23 +171,121 @@ router.post("/disputes/:id/resolve", requireAuth, async (req, res): Promise<void
   const [dispute] = await db.select().from(disputesTable).where(eq(disputesTable.id, id));
   if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
 
-  const isParty = dispute.raisedById === req.user!.userId || dispute.respondentId === req.user!.userId;
-  if (!isParty) { res.status(403).json({ error: "Forbidden" }); return; }
+  const callerId = req.user!.userId;
+  const isAdmin = isAdminIdentity(req.user);
+  const isParty = dispute.raisedById === callerId || dispute.respondentId === callerId;
+  if (!isParty && !isAdmin) { res.status(403).json({ error: "Forbidden" }); return; }
+
   if (dispute.status === "resolved" || dispute.status === "cancelled") {
     res.status(400).json({ error: "Dispute already closed" }); return;
   }
 
+  const { resolution, resolutionNote } = parsed.data;
+  const settlementAction = parsed.data.settlementAction ?? "release_to_escrow";
+
+  // 1. Contested adjudications ('buyer_wins' / 'provider_wins') are strictly restricted to platform admins
+  if ((resolution === "buyer_wins" || resolution === "provider_wins") && !isAdmin) {
+    res.status(403).json({
+      error:
+        "Contested dispute outcomes ('buyer_wins' or 'provider_wins') require platform administrator arbitration. Participants may only propose or confirm a mutual settlement.",
+    });
+    return;
+  }
+
+  // 2. Mutual settlements initiated by a non-admin require confirmation by BOTH parties
+  if (resolution === "mutual" && !isAdmin) {
+    const existingProposal = mutualSettlementProposals.get(id);
+
+    if (!existingProposal) {
+      mutualSettlementProposals.set(id, {
+        proposedById: callerId,
+        resolutionNote,
+        settlementAction,
+        proposedAt: new Date().toISOString(),
+      });
+
+      const counterpartyId = callerId === dispute.raisedById ? dispute.respondentId : dispute.raisedById;
+      await notifyUser(
+        counterpartyId,
+        "dispute_mutual_proposal",
+        `A mutual settlement was proposed for dispute "${dispute.title}". Please review and confirm to close the dispute.`,
+        { disputeId: id, proposedById: callerId }
+      ).catch(() => {/* non-critical */});
+
+      res.status(202).json({
+        ...(await formatDispute(dispute)),
+        awaitingCounterpartyConsent: true,
+        message: "Mutual settlement proposal recorded. The other party must confirm before the dispute is closed.",
+      });
+      return;
+    }
+
+    if (existingProposal.proposedById === callerId) {
+      res.status(409).json({
+        error: "You already proposed a mutual settlement. Awaiting confirmation from the other party.",
+      });
+      return;
+    }
+  }
+
+  // 3. Finalize resolution and bind escrow/payment transition atomically
+  const finalSettlementAction =
+    mutualSettlementProposals.get(id)?.settlementAction ?? settlementAction;
+
   const [updated] = await db.update(disputesTable).set({
-    resolution: parsed.data.resolution,
-    resolutionNote: parsed.data.resolutionNote,
+    resolution,
+    resolutionNote: isAdmin ? `[Admin Arbitration] ${resolutionNote}` : resolutionNote,
     status: "resolved",
     resolvedAt: new Date(),
   }).where(eq(disputesTable.id, id)).returning();
 
-  const otherId = req.user!.userId === dispute.raisedById ? dispute.respondentId : dispute.raisedById;
-  await notifyUser(otherId, "dispute_resolved", `Dispute "${dispute.title}" has been resolved`, { disputeId: id });
+  mutualSettlementProposals.delete(id);
 
-  res.json(await formatDispute(updated));
+  // Check if any OTHER open disputes remain on this requirement before unfreezing/transitioning escrow
+  const otherDisputes = await db
+    .select()
+    .from(disputesTable)
+    .where(eq(disputesTable.requirementId, dispute.requirementId));
+  const hasOtherOpenDisputes = otherDisputes.some(
+    (d) => d.id !== id && (d.status === "open" || d.status === "provider_responded")
+  );
+
+  let escrowOutcome: "refunded" | "held" | "disputed" = "disputed";
+  if (!hasOtherOpenDisputes) {
+    if (resolution === "buyer_wins" || (resolution === "mutual" && finalSettlementAction === "refund_buyer")) {
+      escrowOutcome = "refunded";
+      await syncUnifiedEscrowStatus({
+        requirementId: dispute.requirementId,
+        escrowStatus: "refunded",
+        requirementStatus: "cancelled",
+      });
+    } else {
+      // 'provider_wins' or 'mutual' releasing back to held escrow for payout
+      escrowOutcome = "held";
+      await syncUnifiedEscrowStatus({
+        requirementId: dispute.requirementId,
+        escrowStatus: "held",
+        requirementStatus: "in_progress",
+      });
+    }
+  }
+
+  const notifyTargets = new Set<string>([dispute.raisedById, dispute.respondentId]);
+  notifyTargets.delete(callerId);
+  for (const targetId of notifyTargets) {
+    await notifyUser(
+      targetId,
+      "dispute_resolved",
+      `Dispute "${dispute.title}" has been resolved (${resolution}). Escrow status: ${escrowOutcome}.`,
+      { disputeId: id, resolution, escrowOutcome }
+    ).catch(() => {/* non-critical */});
+  }
+
+  res.json({
+    ...(await formatDispute(updated)),
+    awaitingCounterpartyConsent: false,
+    escrowOutcome,
+  });
 });
 
 const TriggerDisputeBody = z.object({
@@ -156,7 +297,7 @@ const TriggerDisputeBody = z.object({
 /**
  * POST /api/requirements/:requirementId/dispute
  * Allows either the Buyer or the Provider to raise an official dispute on an escrow payment.
- * This freezes the escrow funds (blocking release and approvals) and alerts administrators.
+ * This freezes escrow funds across BOTH payment models (blocking release and approvals) and alerts admins.
  */
 router.post("/requirements/:requirementId/dispute", requireAuth, async (req, res): Promise<void> => {
   const requirementId = Array.isArray(req.params.requirementId)
@@ -248,8 +389,14 @@ router.post("/requirements/:requirementId/dispute", requireAuth, async (req, res
       return [disp];
     });
 
+    // D. Also freeze server escrow_payments record so /api/escrow/:id/release is guaranteed blocked
+    await syncUnifiedEscrowStatus({
+      requirementId,
+      escrowStatus: "disputed",
+      requirementStatus: "disputed",
+    });
+
     // 4. Alert explicitly authorized platform admins only
-    const { isAdminIdentity } = await import("../lib/security.js");
     const candidateAdmins = await db
       .select({ id: usersTable.id, email: usersTable.email, role: usersTable.role })
       .from(usersTable);

@@ -34,6 +34,8 @@ export interface GroundingSourceLink {
   hostname: string;
 }
 
+export type TenderVerificationLevel = "direct_notice_linked" | "discovery_signal";
+
 export interface GovernmentTenderNotice {
   id: string;
   tenderRefId: string;
@@ -47,6 +49,9 @@ export interface GovernmentTenderNotice {
   estimatedValueLabel: string;
   emdLabel: string;
   closingDate: string | null;
+  closingDateConfidence: "stated" | "unverified";
+  verificationLevel: TenderVerificationLevel;
+  expiresAt: string;
   summary: string;
   officialUrl: string;
   hasDirectNoticeLink: boolean;
@@ -425,9 +430,25 @@ export function parseGroundedTenderResponse(
     const rawUrl = sanitizeOfficialUrl(item?.officialUrl);
     const portal = normalizePortal(item?.portal, rawUrl);
     const workCategory = normalizeWorkCategory(item?.workCategory, title);
-    const tenderRefId = String(item?.tenderRefId ?? "").trim() || "Public NIT";
-    const state = String(item?.state ?? "").trim() || (portal === "Telangana eProcurement" ? "Telangana" : "India");
-    const city = String(item?.city ?? "").trim() || (state === "Telangana" ? "Hyderabad" : "Multiple");
+
+    // Honest missing-field handling: never fabricate plausible NIT IDs or cities/states
+    const rawRef = String(item?.tenderRefId ?? "").trim();
+    const tenderRefId =
+      rawRef && !/^(null|undefined|n\/a|unknown|public nit)$/i.test(rawRef)
+        ? rawRef
+        : "Not stated in notice";
+
+    const rawState = String(item?.state ?? "").trim();
+    const state =
+      rawState && !/^(null|undefined|n\/a|unknown)$/i.test(rawState)
+        ? rawState
+        : "Not specified";
+
+    const rawCity = String(item?.city ?? "").trim();
+    const city =
+      rawCity && !/^(null|undefined|n\/a|unknown)$/i.test(rawCity)
+        ? rawCity
+        : "Not specified";
 
     const estimatedValueInr = parseNumericValueInr(item?.estimatedValueInr);
     const rawValueLabel = String(item?.estimatedValueLabel ?? "").trim();
@@ -445,10 +466,11 @@ export function parseGroundedTenderResponse(
     const rawClosing = String(item?.closingDate ?? "").trim();
     const closingDate =
       rawClosing && !/^null|undefined|unknown|n\/a$/i.test(rawClosing) ? rawClosing : null;
+    const closingDateConfidence: "stated" | "unverified" = closingDate ? "stated" : "unverified";
 
     const summary =
       String(item?.summary ?? "").trim() ||
-      `Active civil works tender notice published by ${authority} on ${portal}. Verify official NIT documents before DSC bid submission.`;
+      `Discovery notice indexed for ${authority} on ${portal}. Verify full NIT terms and closing dates directly on the official portal.`;
 
     const { url: officialUrl, hasDirectNoticeLink, sourceTitle } = matchBestGroundedSource(
       rawUrl,
@@ -456,6 +478,16 @@ export function parseGroundedTenderResponse(
       authority,
       groundingSources
     );
+    const verificationLevel: TenderVerificationLevel = hasDirectNoticeLink
+      ? "direct_notice_linked"
+      : "discovery_signal";
+
+    const fetchedMs = Date.parse(fetchedAt);
+    const defaultExpiryMs = (Number.isFinite(fetchedMs) ? fetchedMs : Date.now()) + MAX_TENDER_CACHE_AGE_MS;
+    const parsedClosingMs = closingDate ? parseClosingEndOfDayMs(closingDate) : null;
+    const expiresAtMs =
+      parsedClosingMs !== null ? Math.min(defaultExpiryMs, parsedClosingMs) : defaultExpiryMs;
+    const expiresAt = new Date(expiresAtMs).toISOString();
 
     const fingerprint = `${portal}|${tenderRefId.toLowerCase()}|${title.toLowerCase().slice(0, 72)}`;
     const id = `gov-${crypto.createHash("sha256").update(fingerprint).digest("hex").slice(0, 14)}`;
@@ -475,6 +507,9 @@ export function parseGroundedTenderResponse(
       estimatedValueLabel,
       emdLabel,
       closingDate,
+      closingDateConfidence,
+      verificationLevel,
+      expiresAt,
       summary,
       officialUrl,
       hasDirectNoticeLink,
@@ -489,6 +524,35 @@ export function parseGroundedTenderResponse(
     groundingSources,
     searchQueries,
   };
+}
+
+export const MAX_TENDER_CACHE_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+function parseClosingEndOfDayMs(closingDate: string): number | null {
+  const trimmed = closingDate.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const ms = Date.parse(`${trimmed}T23:59:59.999Z`);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Determines whether a cached government tender notice is expired (past closing date or stale TTL).
+ */
+export function isTenderExpired(tender: GovernmentTenderNotice, nowMs = Date.now()): boolean {
+  if (tender.closingDate) {
+    const closingMs = parseClosingEndOfDayMs(tender.closingDate);
+    if (closingMs !== null && closingMs < nowMs) {
+      return true;
+    }
+  }
+  const fetchedMs = Date.parse(tender.fetchedAt);
+  if (Number.isFinite(fetchedMs) && nowMs - fetchedMs > MAX_TENDER_CACHE_AGE_MS) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -590,12 +654,12 @@ function buildSearchGroundingPrompt(regionFocus: TenderRegionFocus, focusKeyword
     `{`,
     `  "tenders": [`,
     `    {`,
-    `      "tenderRefId": "Official NIT or Tender Reference ID if stated in search results, else 'Public NIT'",`,
+    `      "tenderRefId": "Official NIT or Tender Reference ID if explicitly stated, else null (never invent)",`,
     `      "title": "Concise official title of the civil work tender",`,
     `      "authority": "Issuing government department or agency (e.g., GHMC, CPWD, Telangana R&B, NHAI)",`,
     `      "portal": "One of: Telangana eProcurement | CPPP (eProcure) | GeM | State eTenders | NHAI / CPWD",`,
-    `      "state": "Indian state name (e.g., Telangana, Maharashtra, Karnataka, Pan-India)",`,
-    `      "city": "City or district name (e.g., Hyderabad, Warangal, Bengaluru)",`,
+    `      "state": "Indian state name if explicitly stated in the notice, else null",`,
+    `      "city": "City or district name if explicitly stated in the notice, else null",`,
     `      "workCategory": "One of: Roads & Bridges | Buildings & RCC | Water & Drainage | Electrical & MEP | Structural Steel & Industrial | General Civil Works",`,
     `      "estimatedValueInr": 45000000,`,
     `      "estimatedValueLabel": "₹4.50 Cr or 'As per NIT' if undisclosed",`,
@@ -802,9 +866,13 @@ export class GovernmentTendersService {
           fetchedAt
         );
 
-        // Merge newest grounded notices into cache, keeping most recent up to cap
+        // Prune expired/closed cached notices before merging newest grounded results
+        this.pruneExpiredTenders();
+
         for (const tender of tenders) {
-          this.tendersById.set(tender.id, tender);
+          if (!isTenderExpired(tender)) {
+            this.tendersById.set(tender.id, tender);
+          }
         }
 
         if (this.tendersById.size > MAX_STORED_TENDERS) {
@@ -867,7 +935,19 @@ export class GovernmentTendersService {
     return runPromise;
   }
 
+  public pruneExpiredTenders(nowMs = Date.now()): number {
+    let removed = 0;
+    for (const [id, tender] of this.tendersById.entries()) {
+      if (isTenderExpired(tender, nowMs)) {
+        this.tendersById.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   public getSnapshot(filters: GovernmentTenderFilters = {}): GovernmentTendersSnapshot {
+    this.pruneExpiredTenders();
     const allTenders = Array.from(this.tendersById.values());
     const filteredTenders = filterGovernmentTenders(allTenders, filters);
 

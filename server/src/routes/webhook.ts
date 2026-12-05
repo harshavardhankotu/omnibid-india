@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { db } from "../db/connection.js";
 import { webhook_events, escrow_payments, requirements, disputes } from "../db/schema.js";
 import { isConfiguredSecret, verifyHmacSha256TimingSafe } from "../lib/security.js";
+import { syncUnifiedEscrowStatus } from "../services/escrow.service.js";
 
 const router: IRouter = Router();
 
@@ -97,6 +98,7 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
         return;
       }
 
+      let syncedRequirementId: string | null = null;
       await db.transaction(async (tx) => {
         const [escrow] = await tx
           .select()
@@ -122,8 +124,19 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
             .update(requirements)
             .set({ status: "in_escrow" })
             .where(eq(requirements.id, escrow.requirement_id));
+
+          syncedRequirementId = escrow.requirement_id;
         }
       });
+
+      if (syncedRequirementId) {
+        await syncUnifiedEscrowStatus({
+          requirementId: syncedRequirementId,
+          escrowStatus: "held",
+          paymentRef: razorpayPaymentId,
+          requirementStatus: "in_progress",
+        });
+      }
     } else if (event === "transfer.processed") {
       console.log(`[Webhook] Razorpay Route transfer confirmed for resource ${resourceId}`);
     } else if (event === "dispute.created") {
@@ -131,6 +144,7 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
       const paymentId = disputeEntity?.payment_id;
       const reason = disputeEntity?.reason_code || "Dispute created via Razorpay";
 
+      let disputedRequirementId: string | null = null;
       await db.transaction(async (tx) => {
         const [escrow] = await tx
           .select()
@@ -162,8 +176,18 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
             evidence_urls: [],
             status: "open",
           });
+
+          disputedRequirementId = escrow.requirement_id;
         }
       });
+
+      if (disputedRequirementId) {
+        await syncUnifiedEscrowStatus({
+          requirementId: disputedRequirementId,
+          escrowStatus: "disputed",
+          requirementStatus: "disputed",
+        });
+      }
     }
 
     res.status(200).json({

@@ -14,13 +14,48 @@ DROP POLICY IF EXISTS select_bids ON bids;
 DROP POLICY IF EXISTS mutate_bids ON bids;
 
 -- =========================================================================
--- USERS TABLE POLICIES
+-- USERS TABLE POLICIES (CRITICAL SECURITY HARDENING)
 -- =========================================================================
+-- Never expose password_hash, phone, email, PAN, Aadhaar vault refs, or linked
+-- payout account IDs via a broad SELECT USING (true) policy.
 
--- SELECT: Allow anyone (or authenticated users) to view public user profile info
+-- Restrict direct SELECT on the users table strictly to the authenticated owner.
 CREATE POLICY select_users ON users
   FOR SELECT
-  USING (true);
+  TO authenticated
+  USING (id = auth.uid());
+
+-- Explicitly revoke direct column-level SELECT on credentials & sensitive PII
+-- from client-facing Supabase roles (defense in depth alongside RLS).
+REVOKE ALL ON TABLE users FROM anon;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'password_hash'
+  ) THEN
+    REVOKE SELECT (password_hash) ON TABLE users FROM anon, authenticated;
+  END IF;
+END $$;
+
+-- Public directory view exposing ONLY non-sensitive marketplace profile fields.
+CREATE OR REPLACE VIEW public_user_profiles
+WITH (security_barrier = true) AS
+SELECT
+  id,
+  name,
+  role,
+  city,
+  state,
+  avatar_url,
+  trust_score,
+  omni_score,
+  is_verified,
+  kyc_status,
+  created_at
+FROM users;
+
+GRANT SELECT ON public_user_profiles TO anon, authenticated;
 
 -- INSERT/UPDATE/DELETE: Allow only the user whose id matches the authenticated session
 CREATE POLICY mutate_users ON users
@@ -93,3 +128,60 @@ CREATE POLICY mutate_compliance_vault ON compliance_vault
   TO authenticated
   USING (user_id = auth.uid())
   WITH CHECK (user_id = auth.uid());
+
+-- =========================================================================
+-- PAYMENTS, ESCROW, WORK PROOFS & DISPUTES POLICIES (PARTICIPANT-SCOPED)
+-- =========================================================================
+
+DO $$
+BEGIN
+  IF to_regclass('public.payments') IS NOT NULL THEN
+    ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS select_payments ON payments;
+    CREATE POLICY select_payments ON payments
+      FOR SELECT
+      TO authenticated
+      USING (buyer_id = auth.uid() OR provider_id = auth.uid());
+  END IF;
+
+  IF to_regclass('public.escrow_payments') IS NOT NULL THEN
+    ALTER TABLE escrow_payments ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS select_escrow_payments ON escrow_payments;
+    CREATE POLICY select_escrow_payments ON escrow_payments
+      FOR SELECT
+      TO authenticated
+      USING (
+        EXISTS (
+          SELECT 1 FROM requirements r
+          WHERE r.id = escrow_payments.requirement_id AND r.buyer_id = auth.uid()
+        ) OR EXISTS (
+          SELECT 1 FROM bids b
+          WHERE b.id = escrow_payments.bid_id AND b.provider_id = auth.uid()
+        )
+      );
+  END IF;
+
+  IF to_regclass('public.disputes') IS NOT NULL THEN
+    ALTER TABLE disputes ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS select_disputes ON disputes;
+    CREATE POLICY select_disputes ON disputes
+      FOR SELECT
+      TO authenticated
+      USING (raised_by_id = auth.uid() OR respondent_id = auth.uid());
+  END IF;
+
+  IF to_regclass('public.work_proofs') IS NOT NULL THEN
+    ALTER TABLE work_proofs ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS select_work_proofs ON work_proofs;
+    CREATE POLICY select_work_proofs ON work_proofs
+      FOR SELECT
+      TO authenticated
+      USING (
+        provider_id = auth.uid() OR EXISTS (
+          SELECT 1 FROM requirements r
+          WHERE r.id = work_proofs.requirement_id AND r.buyer_id = auth.uid()
+        )
+      );
+  END IF;
+END $$;
+

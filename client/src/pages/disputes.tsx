@@ -111,18 +111,33 @@ export default function Disputes() {
     );
   };
 
+  const isAdmin = String(user?.role ?? "") === "admin";
+
   const handleResolve = () => {
     if (!resolveDialog || !resolutionNote.trim()) return;
+    const selectedResolution = isAdmin ? resolution : "mutual";
     resolveMutation.mutate(
-      { id: resolveDialog.id, data: { resolution, resolutionNote } },
+      { id: resolveDialog.id, data: { resolution: selectedResolution, resolutionNote } },
       {
-        onSuccess: () => {
-          toast({ title: "Dispute resolved", description: "Both parties have been notified." });
+        onSuccess: (res: any) => {
+          if (res?.awaitingCounterpartyConsent) {
+            toast({
+              title: "Mutual settlement proposed",
+              description: "Waiting for the other party to confirm before closing the dispute.",
+            });
+          } else {
+            toast({ title: "Dispute resolved", description: "Both parties have been notified and escrow state updated." });
+          }
           qc.invalidateQueries({ queryKey: getListDisputesQueryKey() });
           setResolveDialog(null);
           setResolutionNote("");
         },
-        onError: () => toast({ title: "Error", description: "Failed to resolve dispute", variant: "destructive" }),
+        onError: (err: any) =>
+          toast({
+            title: "Unable to resolve dispute",
+            description: err?.message || "Failed to resolve dispute",
+            variant: "destructive",
+          }),
       }
     );
   };
@@ -137,7 +152,7 @@ export default function Disputes() {
               Disputes
             </h1>
             <p className="text-sm text-muted-foreground mt-0.5">
-              3-step resolution: raise → respond → resolve within 7 days
+              Escrow stays frozen until both parties confirm mutual settlement or a platform administrator arbitrates.
             </p>
           </div>
         </div>
@@ -160,8 +175,14 @@ export default function Disputes() {
           {disputeList.map((dispute) => {
             const isRaisedByMe = dispute.raisedById === user.id;
             const isRespondent = dispute.respondentId === user.id;
+            const pendingBy = (dispute as any).pendingMutualProposalBy as string | null | undefined;
+            const iProposedMutual = pendingBy === user.id;
+            const counterpartyProposedMutual = Boolean(pendingBy && pendingBy !== user.id);
             const canRespond = isRespondent && dispute.status === "open";
-            const canResolve = (isRaisedByMe || isRespondent) && dispute.status === "provider_responded";
+            const canResolve =
+              (isAdmin || isRaisedByMe || isRespondent) &&
+              (dispute.status === "provider_responded" || (isAdmin && dispute.status === "open")) &&
+              !iProposedMutual;
 
             return (
               <Card key={dispute.id} className="border">
@@ -171,8 +192,18 @@ export default function Disputes() {
                       <div className="flex items-center gap-2 flex-wrap mb-1">
                         {statusBadge(dispute.status)}
                         {dispute.resolution && resolutionBadge(dispute.resolution)}
+                        {counterpartyProposedMutual && dispute.status !== "resolved" && (
+                          <Badge variant="outline" className="text-xs bg-amber-50 text-amber-800 border-amber-200">
+                            Mutual settlement awaiting your confirmation
+                          </Badge>
+                        )}
+                        {iProposedMutual && dispute.status !== "resolved" && (
+                          <Badge variant="outline" className="text-xs bg-blue-50 text-blue-700 border-blue-200">
+                            Awaiting counterparty confirmation
+                          </Badge>
+                        )}
                         <Badge variant="outline" className="text-xs">
-                          {isRaisedByMe ? "You raised" : "Raised against you"}
+                          {isRaisedByMe ? "You raised" : isRespondent ? "Raised against you" : "Admin review"}
                         </Badge>
                       </div>
                       <CardTitle className="text-base">{dispute.title}</CardTitle>
@@ -236,11 +267,18 @@ export default function Disputes() {
                     {canResolve && (
                       <Button
                         size="sm"
-                        onClick={() => setResolveDialog(dispute)}
+                        onClick={() => {
+                          setResolution("mutual");
+                          setResolveDialog(dispute);
+                        }}
                         data-testid={`button-resolve-${dispute.id}`}
                       >
                         <Gavel className="h-3.5 w-3.5 mr-1.5" />
-                        Resolve Dispute
+                        {isAdmin
+                          ? "Arbitrate Dispute"
+                          : counterpartyProposedMutual
+                            ? "Confirm Mutual Settlement"
+                            : "Propose Mutual Settlement"}
                       </Button>
                     )}
                   </div>
@@ -288,31 +326,35 @@ export default function Disputes() {
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
                 <AlertTriangle className="h-5 w-5 text-orange-500" />
-                Resolve Dispute
+                {isAdmin ? "Admin Dispute Arbitration" : "Mutual Settlement Confirmation"}
               </DialogTitle>
             </DialogHeader>
             <div className="space-y-4">
               <p className="text-sm text-muted-foreground">
-                Both parties agree to close this dispute. Select the resolution outcome.
+                {isAdmin
+                  ? "Select the binding arbitration outcome. Escrow funds will automatically transition upon confirmation."
+                  : "Mutual settlement requires confirmation from both parties. Contested buyer-wins or provider-wins awards are adjudicated exclusively by platform administrators."}
               </p>
+              {isAdmin && (
+                <div>
+                  <Label className="text-sm font-medium mb-1.5 block">Arbitration outcome</Label>
+                  <Select value={resolution} onValueChange={(v) => setResolution(v as typeof resolution)}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="mutual">Mutual agreement — both parties settled</SelectItem>
+                      <SelectItem value="buyer_wins">Buyer wins — refund held escrow</SelectItem>
+                      <SelectItem value="provider_wins">Provider wins — unfreeze escrow for payout</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
               <div>
-                <Label className="text-sm font-medium mb-1.5 block">Resolution outcome</Label>
-                <Select value={resolution} onValueChange={(v) => setResolution(v as typeof resolution)}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="mutual">Mutual agreement — both parties settled</SelectItem>
-                    <SelectItem value="buyer_wins">Buyer wins — service not delivered</SelectItem>
-                    <SelectItem value="provider_wins">Provider wins — work was completed</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div>
-                <Label htmlFor="resolution-note" className="text-sm">Resolution note</Label>
+                <Label htmlFor="resolution-note" className="text-sm">Settlement / arbitration note</Label>
                 <Textarea
                   id="resolution-note"
-                  placeholder="Briefly describe how this was resolved..."
+                  placeholder="Briefly describe the agreed resolution or arbitration rationale..."
                   rows={3}
                   className="mt-1.5"
                   value={resolutionNote}
@@ -323,7 +365,7 @@ export default function Disputes() {
             <DialogFooter>
               <Button variant="outline" onClick={() => setResolveDialog(null)}>Cancel</Button>
               <Button onClick={handleResolve} disabled={resolutionNote.length < 5 || resolveMutation.isPending}>
-                Confirm Resolution
+                {isAdmin ? "Record Binding Decision" : "Submit Mutual Confirmation"}
               </Button>
             </DialogFooter>
           </DialogContent>

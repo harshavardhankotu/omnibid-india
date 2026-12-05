@@ -7,7 +7,14 @@ export const kycStatusEnum = pgEnum("kyc_status", ["pending", "verified", "rejec
 export const sectorEnum = pgEnum("sector", ["IT", "Construction", "Logistics", "Legal"]);
 export const requirementStatusEnum = pgEnum("requirement_status", ["open", "in_escrow", "completed", "disputed"]);
 export const bidStatusEnum = pgEnum("bid_status", ["pending", "accepted", "rejected"]);
-export const escrowStatusEnum = pgEnum("escrow_status", ["held", "released", "disputed", "refunded"]);
+export const escrowStatusEnum = pgEnum("escrow_status", [
+  "pending",
+  "held",
+  "partially_released",
+  "released",
+  "disputed",
+  "refunded",
+]);
 export const disputeStatusEnum = pgEnum("dispute_status", ["open", "arbitration", "resolved"]);
 
 // 1. Users Table
@@ -77,6 +84,13 @@ export const bids = pgTable(
   ]
 );
 
+export interface ReleasedMilestoneRecord {
+  milestoneIndex: number;
+  transferId: string;
+  amountPaise: number;
+  releasedAt: string;
+}
+
 // 4. Escrow Payments Table
 export const escrow_payments = pgTable(
   "escrow_payments",
@@ -90,7 +104,8 @@ export const escrow_payments = pgTable(
     platform_fee: numeric("platform_fee", { precision: 12, scale: 2 }).notNull(), // 2%
     tds_amount: numeric("tds_amount", { precision: 12, scale: 2 }).notNull().default("0.00"), // 2% under Sec 194C/J if > ₹30,000
     net_provider_payout: numeric("net_provider_payout", { precision: 12, scale: 2 }).notNull(),
-    status: escrowStatusEnum("status").notNull().default("held"),
+    status: escrowStatusEnum("status").notNull().default("pending"),
+    released_milestones: jsonb("released_milestones").$type<ReleasedMilestoneRecord[]>().default([]),
     created_at: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

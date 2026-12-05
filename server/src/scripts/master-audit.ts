@@ -228,8 +228,9 @@ export async function runMasterSystemAudit() {
     tdsRate: 0.02,
   });
 
-  assert(ledger.isBalanced, "UC-11", "Double-Entry Balance", "Debits exactly equal Credits (Discrepancy: 0 Paise)");
-  assert(ledger.debits.buyerEscrowInflowPaise === 122400000, "UC-11", "Debit Cash Inflow", "Escrow cash inflow recorded as Rs. 12,24,000");
+  assert(ledger.isBalanced, "UC-11", "Double-Entry Balance", "Debits exactly equal Credits including GST on platform fee (Discrepancy: 0 Paise)");
+  assert(ledger.debits.buyerEscrowInflowPaise === 122832000, "UC-11", "Debit Cash Inflow", "Escrow cash inflow recorded as Rs. 12,28,320 (Bid + 2% Fee + 18% GST on Fee)");
+  assert(ledger.credits.gstLiabilityPaise.totalGstPaise === 432000, "UC-11", "GST on Platform Fee", "18% IGST on Rs. 24,000 facilitation fee recorded as Rs. 4,320");
   assert(ledger.credits.contractorNetPayablePaise === 117600000, "UC-11", "Credit Contractor Payable", "Contractor net credit recorded as Rs. 11,76,000");
 
   // ---------------------------------------------------------------------------

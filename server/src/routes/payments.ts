@@ -11,6 +11,7 @@ import {
   isSafeHttpUrl,
   verifyHmacSha256TimingSafe,
 } from "../lib/security.js";
+import { hasActiveDisputeFreeze, syncUnifiedEscrowStatus } from "../services/escrow.service.js";
 
 const router: IRouter = Router();
 
@@ -52,7 +53,8 @@ function calcFees(totalAmount: number) {
   const platformFeePercent = 2.0;
   const platformFeePaise = Math.round((totalPaise * 200) / 10000);
   const tdsPaise = totalPaise > 3000000 ? Math.round((totalPaise * 200) / 10000) : 0;
-  const netToProviderPaise = Math.max(0, totalPaise - platformFeePaise - tdsPaise);
+  // Buyer pays bid + 2% platform fee; contractor receives bid minus statutory TDS (no double deduction of platform fee)
+  const netToProviderPaise = Math.max(0, totalPaise - tdsPaise);
   return {
     platformFeePercent,
     platformFeeAmount: platformFeePaise / 100,
@@ -388,6 +390,31 @@ router.post("/requirements/:requirementId/payment/verify-signature", requireAuth
     return;
   }
 
+  // Verify captured payment status, order_id, currency, and exact expected payable amount from Razorpay API
+  const expectedPayablePaise = Math.round(
+    (Number(payment.totalAmount) + Number(payment.platformFeeAmount)) * 100
+  );
+  let gatewayPayment: any;
+  try {
+    gatewayPayment = await rzp.client.payments.fetch(razorpay_payment_id);
+  } catch {
+    res.status(502).json({ error: "Unable to confirm payment capture status with Razorpay." });
+    return;
+  }
+
+  if (
+    !gatewayPayment ||
+    gatewayPayment.order_id !== razorpay_order_id ||
+    String(gatewayPayment.status || "").toLowerCase() !== "captured" ||
+    String(gatewayPayment.currency || "").toUpperCase() !== "INR" ||
+    Number(gatewayPayment.amount) !== expectedPayablePaise
+  ) {
+    res.status(400).json({
+      error: "Captured payment verification failed: order, currency, capture status, or amount does not match.",
+    });
+    return;
+  }
+
   const [updatedPayment] = await db
     .update(paymentsTable)
     .set({
@@ -403,6 +430,13 @@ router.post("/requirements/:requirementId/payment/verify-signature", requireAuth
     .update(requirementsTable)
     .set({ status: "in_progress" })
     .where(eq(requirementsTable.id, payment.requirementId));
+
+  await syncUnifiedEscrowStatus({
+    requirementId: payment.requirementId,
+    escrowStatus: "held",
+    paymentRef: razorpay_payment_id,
+    requirementStatus: "in_progress",
+  });
 
   res.json({
     success: true,
@@ -433,8 +467,8 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
   const [payment] = await db.select().from(paymentsTable).where(eq(paymentsTable.requirementId, requirementId));
   if (!payment) { res.status(404).json({ error: "Payment not found" }); return; }
 
-  // 3. Guard against active dispute freezing
-  if (payment.escrowStatus === "disputed") {
+  // 3. Guard against active dispute freezing across BOTH payment/escrow models
+  if (payment.escrowStatus === "disputed" || (await hasActiveDisputeFreeze(requirementId))) {
     res.status(409).json({
       error: "Cannot release funds — payment workflow is currently frozen due to an active dispute.",
     });
@@ -514,6 +548,13 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
       return [pmt];
     });
 
+    await syncUnifiedEscrowStatus({
+      requirementId,
+      escrowStatus: "released",
+      milestonesCompleted: payment.totalMilestones,
+      requirementStatus: "completed",
+    });
+
     recalculateOmniScore(payment.providerId).catch(() => {/* non-critical */});
 
     res.json({
@@ -584,7 +625,7 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
   if (!payment) { res.status(404).json({ error: "Payment not found" }); return; }
   if (payment.buyerId !== req.user!.userId) { res.status(403).json({ error: "Forbidden" }); return; }
 
-  if (payment.escrowStatus === "disputed") {
+  if (payment.escrowStatus === "disputed" || (await hasActiveDisputeFreeze(requirementId))) {
     res.status(409).json({ error: "Milestone approval and release is frozen due to an active dispute." });
     return;
   }
@@ -690,6 +731,12 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
   if (parsed.data.approved) {
     const newCompleted = payment.milestonesCompleted + 1;
     const allDone = newCompleted >= payment.totalMilestones;
+    await syncUnifiedEscrowStatus({
+      requirementId,
+      escrowStatus: allDone ? "released" : "in_progress",
+      milestonesCompleted: newCompleted,
+      requirementStatus: allDone ? "completed" : "in_progress",
+    });
     if (allDone) {
       recalculateOmniScore(payment.providerId).catch(() => {/* non-critical */});
     }

@@ -268,10 +268,10 @@ export function GovernmentTendersPanel({ enabled = true }: { enabled?: boolean }
           <div className="space-y-1">
             <CardTitle className="text-lg flex items-center gap-2">
               <Landmark className="h-5 w-5 text-primary shrink-0" />
-              Official Government Civil Tenders
+              Government Civil Tender Discovery Feed
             </CardTitle>
             <CardDescription>
-              Live civil work notifications indexed via Search Grounding across Telangana eProcurement, CPPP, GeM, CPWD &amp; NHAI portals.
+              Search-grounded civil work discovery across Telangana eProcurement, CPPP, GeM, CPWD &amp; NHAI. Always verify final NIT details and closing dates on the issuing portal.
             </CardDescription>
           </div>
 
@@ -497,6 +497,16 @@ export function GovernmentTendersPanel({ enabled = true }: { enabled?: boolean }
                       <Badge variant="secondary" className="text-[11px] font-normal">
                         {tender.workCategory}
                       </Badge>
+                      <Badge
+                        variant="outline"
+                        className={`text-[11px] font-medium ${
+                          tender.hasDirectNoticeLink
+                            ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                            : "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                        }`}
+                      >
+                        {tender.hasDirectNoticeLink ? "Direct Notice Linked" : "Discovery Signal · Verify on Portal"}
+                      </Badge>
                       <span className="text-[11px] font-mono text-muted-foreground">
                         {tender.tenderRefId}
                       </span>
@@ -513,7 +523,13 @@ export function GovernmentTendersPanel({ enabled = true }: { enabled?: boolean }
                       </span>
                       <span className="inline-flex items-center gap-1">
                         <MapPin className="h-3.5 w-3.5 shrink-0" />
-                        {tender.city}, {tender.state}
+                        {tender.city === "Not specified" && tender.state === "Not specified"
+                          ? "Location per official NIT"
+                          : tender.city === "Not specified"
+                            ? tender.state
+                            : tender.state === "Not specified"
+                              ? tender.city
+                              : `${tender.city}, ${tender.state}`}
                       </span>
                     </div>
                   </div>
