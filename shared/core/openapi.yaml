@@ -1284,6 +1284,35 @@ components:
           type: string
       required: [id, name, email, role, trustScore, isVerified, aadhaarVerified, createdAt]
 
+    PublicUser:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        role:
+          type: string
+          enum: [buyer, provider, both, retail_buyer, enterprise_buyer, solo_provider, agency_provider]
+        city:
+          type: string
+          nullable: true
+        state:
+          type: string
+          nullable: true
+        avatarUrl:
+          type: string
+          nullable: true
+        trustScore:
+          type: number
+        isVerified:
+          type: boolean
+        aadhaarVerified:
+          type: boolean
+        createdAt:
+          type: string
+      required: [id, name, role, trustScore, isVerified, aadhaarVerified, createdAt]
+
     UserProfile:
       allOf:
         - $ref: "#/components/schemas/User"
@@ -1490,7 +1519,7 @@ components:
         - type: object
           properties:
             buyer:
-              $ref: "#/components/schemas/User"
+              $ref: "#/components/schemas/PublicUser"
             bids:
               type: array
               items:

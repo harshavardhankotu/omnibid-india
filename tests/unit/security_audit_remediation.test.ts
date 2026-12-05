@@ -329,6 +329,180 @@ describe("Security Audit Remediation — Critical, High & Business Logic Hardeni
     const baseUrl = `http://127.0.0.1:${port}`;
 
     try {
+      const publicRequirement = await fetch(`${baseUrl}/api/requirements/${reqId}`);
+      const publicRequirementJson: any = await publicRequirement.json();
+      expect(publicRequirement.status).toBe(200);
+      expect(publicRequirementJson.buyer).not.toHaveProperty("email");
+      expect(publicRequirementJson.buyer).not.toHaveProperty("phone");
+      expect(publicRequirementJson.buyer).not.toHaveProperty("pincode");
+
+      const crossRequirementId = crypto.randomUUID();
+      await wsDb.insert(requirementsTable).values({
+        id: crossRequirementId,
+        buyerId,
+        categoryId: catId,
+        title: "Cross-requirement award guard",
+        description: "Must not accept a bid belonging to another requirement",
+        city: "Hyderabad",
+        maxBudget: "500000.00",
+        status: "open",
+        auctionEndsAt: new Date(Date.now() + 86400000),
+      });
+      const crossRequirementAward = await fetch(`${baseUrl}/api/requirements/${crossRequirementId}/accept-bid`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${buyerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ bidId: bidAId }),
+      });
+      expect(crossRequirementAward.status).toBe(400);
+      const [unchangedCrossRequirement] = await wsDb.select().from(requirementsTable)
+        .where(eq(requirementsTable.id, crossRequirementId));
+      expect(unchangedCrossRequirement.status).toBe("open");
+      const [unchangedBid] = await wsDb.select().from(bidsTable).where(eq(bidsTable.id, bidAId));
+      expect(unchangedBid.status).toBe("active");
+
+      const overBudgetRequirementId = crypto.randomUUID();
+      await wsDb.insert(requirementsTable).values({
+        id: overBudgetRequirementId,
+        buyerId,
+        categoryId: catId,
+        title: "Bid budget ceiling guard",
+        description: "Bids above the posted budget must be rejected",
+        city: "Hyderabad",
+        maxBudget: "100000.00",
+        status: "open",
+        auctionEndsAt: new Date(Date.now() + 86400000),
+      });
+      const overBudgetBid = await fetch(`${baseUrl}/api/requirements/${overBudgetRequirementId}/bids`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${providerAToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          bidAmount: 120000,
+          message: "Above the posted budget",
+          estimatedCompletion: "30 days",
+        }),
+      });
+      expect(overBudgetBid.status).toBe(400);
+
+      const buyerBid = await fetch(`${baseUrl}/api/requirements/${reqId}/bids`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${buyerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          bidAmount: 400000,
+          message: "Self-bid attempt",
+          estimatedCompletion: "30 days",
+        }),
+      });
+      expect(buyerBid.status).toBe(403);
+
+      const sealedRequirementId = crypto.randomUUID();
+      await wsDb.insert(requirementsTable).values({
+        id: sealedRequirementId,
+        buyerId,
+        categoryId: catId,
+        title: "Two-envelope duplicate bid guard",
+        description: "A pending sealed bid must prevent a second live bid",
+        city: "Hyderabad",
+        maxBudget: "100000.00",
+        status: "open",
+        bidType: "two_envelope",
+        auctionEndsAt: new Date(Date.now() + 86400000),
+      });
+      const sealedBidBody = {
+        bidAmount: 90000,
+        message: "Sealed technical and commercial offer",
+        estimatedCompletion: "20 days",
+        envelopeAUrl: "https://example.test/envelope-a.pdf",
+      };
+      const firstSealedBid = await fetch(`${baseUrl}/api/requirements/${sealedRequirementId}/bids`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${providerAToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(sealedBidBody),
+      });
+      expect(firstSealedBid.status).toBe(201);
+      const duplicateSealedBid = await fetch(`${baseUrl}/api/requirements/${sealedRequirementId}/bids`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${providerAToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(sealedBidBody),
+      });
+      expect(duplicateSealedBid.status).toBe(400);
+
+      const awardRequirementId = crypto.randomUUID();
+      const winningBidId = crypto.randomUUID();
+      const secondBidId = crypto.randomUUID();
+      await wsDb.insert(requirementsTable).values({
+        id: awardRequirementId,
+        buyerId,
+        categoryId: catId,
+        title: "Single award guard",
+        description: "Only one bid may be awarded",
+        city: "Hyderabad",
+        maxBudget: "100000.00",
+        status: "open",
+        auctionEndsAt: new Date(Date.now() + 86400000),
+      });
+      await wsDb.insert(bidsTable).values([
+        {
+          id: winningBidId,
+          requirementId: awardRequirementId,
+          providerId: providerAId,
+          bidAmount: "90000.00",
+          message: "Winning offer",
+          estimatedCompletion: "20 days",
+          status: "active",
+        },
+        {
+          id: secondBidId,
+          requirementId: awardRequirementId,
+          providerId: providerBId,
+          bidAmount: "95000.00",
+          message: "Alternative offer",
+          estimatedCompletion: "25 days",
+          status: "active",
+        },
+      ]);
+      const awardResponse = await fetch(`${baseUrl}/api/requirements/${awardRequirementId}/accept-bid`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${buyerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ bidId: winningBidId }),
+      });
+      expect(awardResponse.status).toBe(200);
+      const secondAwardResponse = await fetch(`${baseUrl}/api/requirements/${awardRequirementId}/accept-bid`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${buyerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ bidId: secondBidId }),
+      });
+      expect(secondAwardResponse.status).toBe(409);
+      const awardPayments = await wsDb.select().from(paymentsTable)
+        .where(eq(paymentsTable.requirementId, awardRequirementId));
+      expect(awardPayments).toHaveLength(1);
+      expect(awardPayments[0].bidId).toBe(winningBidId);
+      const cancelAwardedRequirement = await fetch(`${baseUrl}/api/requirements/${awardRequirementId}/cancel`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${buyerToken}` },
+      });
+      expect(cancelAwardedRequirement.status).toBe(409);
+
       // High #5a: vendor-ranking blocks competing bidder & outsider (403), allows buyer (200)
       const rankBidder = await fetch(`${baseUrl}/api/market/vendor-ranking/${reqId}`, {
         headers: { Authorization: `Bearer ${providerAToken}` },

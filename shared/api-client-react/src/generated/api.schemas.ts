@@ -73,6 +73,20 @@ export interface User {
   createdAt: string;
 }
 
+export type PublicUser = Pick<
+  User,
+  | "id"
+  | "name"
+  | "role"
+  | "city"
+  | "state"
+  | "avatarUrl"
+  | "trustScore"
+  | "isVerified"
+  | "aadhaarVerified"
+  | "createdAt"
+>;
+
 export interface AuthResponse {
   user: User;
   token: string;
@@ -276,7 +290,7 @@ export interface Bid {
 }
 
 export type RequirementDetail = Requirement & {
-  buyer: User;
+  buyer: PublicUser;
   bids: Bid[];
   category: Category;
 };

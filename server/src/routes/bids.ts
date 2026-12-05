@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { eq, and, desc, asc, avg, count, min } from "drizzle-orm";
+import { eq, and, desc, asc, avg, count, min, inArray } from "drizzle-orm";
 import { db, bidsTable, requirementsTable, usersTable, categoriesTable, reviewsTable, providerSubscriptionsTable, referralsTable } from "@omnibid/db";
 import { CreateBidBody, ListBidsQueryParams } from "@omnibid/api-zod";
 import { requireAuth, optionalAuth, requireCompliance } from "../middlewares/auth";
@@ -97,6 +97,8 @@ router.get("/requirements/:requirementId/bids", optionalAuth, async (req, res): 
 
   const formatted = (await Promise.all(bids.map(formatBid))).map((item) => {
     const isMyBid = req.user?.userId === item.providerId;
+    const canViewEnvelopeA =
+      isMyBid || requirement?.buyerId === req.user?.userId || isAdminUser;
     const isApproved = item.status === "envelope_a_approved" || item.status === "accepted";
     const hideFinancial = isTwoEnvelope && !isMyBid && !isApproved && !isAdminUser;
     const shouldMaskIdentity =
@@ -111,6 +113,7 @@ router.get("/requirements/:requirementId/bids", optionalAuth, async (req, res): 
       providerCity: shouldMaskIdentity ? null : item.providerCity,
       proofOfWork: shouldMaskIdentity ? null : item.proofOfWork,
       portfolioUrl: shouldMaskIdentity ? null : item.portfolioUrl,
+      envelopeAUrl: canViewEnvelopeA ? item.envelopeAUrl : null,
       subcontractorName: shouldMaskIdentity ? null : item.subcontractorName,
       bidAmount: hideFinancial ? 0 : item.bidAmount,
       message: hideFinancial ? "Financial bid hidden until Envelope A approval" : item.message,
@@ -132,14 +135,27 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
   const parsed = CreateBidBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
+  const [bidder] = await db
+    .select({ role: usersTable.role })
+    .from(usersTable)
+    .where(eq(usersTable.id, req.user!.userId));
+  if (!bidder || !["provider", "both", "solo_provider", "agency_provider"].includes(bidder.role)) {
+    res.status(403).json({ error: "Only provider accounts can submit bids." });
+    return;
+  }
+
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
   if (!requirement || requirement.status !== "open") { res.status(400).json({ error: "Requirement not open" }); return; }
+  if (requirement.buyerId === req.user!.userId) {
+    res.status(403).json({ error: "You cannot bid on your own requirement." });
+    return;
+  }
   if (new Date(requirement.auctionEndsAt).getTime() <= Date.now()) {
     res.status(400).json({ error: "Bidding has ended for this requirement." });
     return;
   }
 
-  // Duplicate bid check to prevent multiple active bids from same provider
+  // A provider may only have one live bid per requirement, including sealed bids under review.
   const [existingBid] = await db
     .select()
     .from(bidsTable)
@@ -147,11 +163,11 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
       and(
         eq(bidsTable.requirementId, requirementId),
         eq(bidsTable.providerId, req.user!.userId),
-        eq(bidsTable.status, "active")
+        inArray(bidsTable.status, ["active", "envelope_a_pending", "envelope_a_approved"])
       )
     );
   if (existingBid) {
-    res.status(400).json({ error: "You have already placed an active bid on this requirement." });
+    res.status(400).json({ error: "You already have a live bid on this requirement." });
     return;
   }
 
@@ -185,6 +201,11 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
     validatedBoqQuotes = computedBoq.quotes;
   }
 
+  if (effectiveBidAmount > Number(requirement.maxBudget)) {
+    res.status(400).json({ error: "Bid amount cannot exceed the buyer's maximum budget." });
+    return;
+  }
+
   // Price floor check
   const [category] = await db.select().from(categoriesTable).where(eq(categoriesTable.id, requirement.categoryId));
   if (category?.minBidFloor && effectiveBidAmount < Number(category.minBidFloor)) {
@@ -206,6 +227,10 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
   // For two_envelope requirements, initial status is envelope_a_pending if envelopeAUrl provided
   const isTwoEnvelope = requirement.bidType === "two_envelope";
   const hasEnvA = !!(parsed.data as { envelopeAUrl?: string }).envelopeAUrl;
+  if (isTwoEnvelope && !hasEnvA) {
+    res.status(400).json({ error: "Envelope A is required for a two-envelope bid." });
+    return;
+  }
   const bidStatus = isTwoEnvelope ? (hasEnvA ? "envelope_a_pending" : "active") : "active";
 
   // Snapshot existing bids for L1 comparison, decrement rule check, and subscriber alerts
@@ -445,6 +470,15 @@ router.post("/bids/:id/approve-envelope-a", requireAuth, async (req, res): Promi
     .where(eq(bidsTable.requirementId, bid.requirementId))
     .orderBy(asc(bidsTable.bidAmount));
 
+  if (requirement.status !== "open" || requirement.bidType !== "two_envelope") {
+    res.status(409).json({ error: "Envelope A can only be reviewed on an open two-envelope requirement." });
+    return;
+  }
+  if (bid.status !== "envelope_a_pending") {
+    res.status(409).json({ error: "Only a pending Envelope A can be approved." });
+    return;
+  }
+
   const previousLowestRevealed = existingBidsBeforeReveal.find(
     (b) => b.id !== id && (b.status === "active" || b.status === "envelope_a_approved") && Number(b.bidAmount) > 0
   );
@@ -489,6 +523,15 @@ router.post("/bids/:id/withdraw", requireAuth, async (req, res): Promise<void> =
   const [bid] = await db.select().from(bidsTable).where(eq(bidsTable.id, id));
   if (!bid) { res.status(404).json({ error: "Bid not found" }); return; }
   if (bid.providerId !== req.user!.userId) { res.status(403).json({ error: "Forbidden" }); return; }
+  if (!["active", "envelope_a_pending", "envelope_a_approved"].includes(bid.status)) {
+    res.status(409).json({ error: "This bid can no longer be withdrawn." });
+    return;
+  }
+  const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, bid.requirementId));
+  if (!requirement || requirement.status !== "open") {
+    res.status(409).json({ error: "Bids can only be withdrawn while the requirement is open." });
+    return;
+  }
   const [updated] = await db.update(bidsTable).set({ status: "withdrawn" }).where(eq(bidsTable.id, id)).returning();
   const [withdrawingUser] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, bid.providerId));
   recordRequirementActivity({

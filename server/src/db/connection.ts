@@ -11,8 +11,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
 dotenv.config();
 
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-
 const { Pool } = pg;
 
 const runtimeUrl = (process.env.DATABASE_URL || "").trim();
@@ -26,7 +24,7 @@ const getSSLConfig = (connStr: string) => {
   if (isLocal) return false;
   return {
     ca: caCert,
-    rejectUnauthorized: false,
+    rejectUnauthorized: true,
   };
 };
 

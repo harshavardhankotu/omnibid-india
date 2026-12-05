@@ -388,8 +388,6 @@ export const GetRequirementResponse = zod
       buyer: zod.object({
         id: zod.string(),
         name: zod.string(),
-        email: zod.string(),
-        phone: zod.string().nullish(),
         role: zod.enum([
           "buyer",
           "provider",
@@ -401,7 +399,6 @@ export const GetRequirementResponse = zod
         ]),
         city: zod.string().nullish(),
         state: zod.string().nullish(),
-        pincode: zod.string().nullish(),
         avatarUrl: zod.string().nullish(),
         trustScore: zod.number(),
         isVerified: zod.boolean(),

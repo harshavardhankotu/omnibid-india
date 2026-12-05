@@ -11,7 +11,11 @@ import {
   isSafeHttpUrl,
   verifyHmacSha256TimingSafe,
 } from "../lib/security.js";
-import { hasActiveDisputeFreeze, syncUnifiedEscrowStatus } from "../services/escrow.service.js";
+import {
+  computeMilestonePayoutPaise,
+  hasActiveDisputeFreeze,
+  syncUnifiedEscrowStatus,
+} from "../services/escrow.service.js";
 
 const router: IRouter = Router();
 
@@ -30,13 +34,13 @@ function getRazorpayClient(): { client: Razorpay; keyId: string; keySecret: stri
 
 const CreatePaymentBody = z.object({
   bidId: z.string().uuid(),
-  mobilizationAdvancePct: z.number().min(0).max(50).optional(),
+  mobilizationAdvancePct: z.number().int().min(0).max(50).optional(),
   upiId: z.string().optional(),
-  totalMilestones: z.number().min(1).max(10).optional(),
+  totalMilestones: z.number().int().min(1).max(10).optional(),
 });
 
 const SubmitWorkProofBody = z.object({
-  milestoneNumber: z.number().min(1),
+  milestoneNumber: z.number().int().min(1),
   milestoneTitle: z.string().min(1).max(200),
   notes: z.string().min(1).max(4000),
   proofUrl: z.string().max(2048).optional(),
@@ -210,6 +214,19 @@ router.post("/requirements/:requirementId/payment", requireAuth, async (req, res
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
   if (!requirement) { res.status(404).json({ error: "Requirement not found" }); return; }
   if (requirement.buyerId !== req.user!.userId) { res.status(403).json({ error: "Forbidden" }); return; }
+  if (requirement.winningBidId !== parsed.data.bidId) {
+    res.status(409).json({ error: "Payment can only be initialized for the awarded bid." });
+    return;
+  }
+
+  const [bid] = await db
+    .select()
+    .from(bidsTable)
+    .where(and(eq(bidsTable.id, parsed.data.bidId), eq(bidsTable.requirementId, requirementId)));
+  if (!bid || bid.status !== "accepted") {
+    res.status(409).json({ error: "The awarded bid is no longer available for payment." });
+    return;
+  }
 
   const rzp = getRazorpayClient();
   if (!rzp) {
@@ -219,8 +236,24 @@ router.post("/requirements/:requirementId/payment", requireAuth, async (req, res
 
   const [existing] = await db.select().from(paymentsTable).where(eq(paymentsTable.requirementId, requirementId));
   if (existing) {
+    if (existing.bidId !== parsed.data.bidId) {
+      res.status(409).json({ error: "A payment already exists for a different bid." });
+      return;
+    }
     if (existing.escrowStatus !== "pending") {
       res.json({ payment: formatPayment(existing), workProofs: [] });
+      return;
+    }
+    if (existing.upiTransactionId) {
+      const amountInPaise = Math.round((Number(existing.totalAmount) + Number(existing.platformFeeAmount)) * 100);
+      res.json({
+        payment: formatPayment(existing),
+        workProofs: [],
+        razorpayOrderId: existing.upiTransactionId,
+        amount: amountInPaise,
+        currency: "INR",
+        keyId: rzp.keyId,
+      });
       return;
     }
     try {
@@ -253,12 +286,6 @@ router.post("/requirements/:requirementId/payment", requireAuth, async (req, res
     }
     return;
   }
-
-  const [bid] = await db
-    .select()
-    .from(bidsTable)
-    .where(and(eq(bidsTable.id, parsed.data.bidId), eq(bidsTable.requirementId, requirementId)));
-  if (!bid) { res.status(404).json({ error: "Bid not found for this requirement" }); return; }
 
   const totalAmount = Number(bid.bidAmount);
   const { platformFeePercent, platformFeeAmount, tdsAmount, netToProvider, totalPayablePaise } = calcFees(totalAmount);
@@ -420,7 +447,7 @@ router.post("/requirements/:requirementId/payment/verify-signature", requireAuth
     .set({
       escrowStatus: "held",
       upiTransactionId: razorpay_payment_id,
-      advanceReleased: payment.mobilizationAdvancePct > 0,
+      advanceReleased: false,
       updatedAt: new Date(),
     })
     .where(eq(paymentsTable.id, payment.id))
@@ -475,10 +502,10 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
     return;
   }
 
-  // 4. Guard: only release when funds are actively held
-  if (payment.escrowStatus !== "held" && payment.escrowStatus !== "in_progress") {
+  // 4. Full release is only valid before any milestone has been paid.
+  if (payment.escrowStatus !== "held" || payment.milestonesCompleted > 0) {
     res.status(409).json({
-      error: `Cannot release funds — current status is '${payment.escrowStatus}'.`,
+      error: "Cannot release the full balance after milestone disbursement has started.",
     });
     return;
   }
@@ -490,6 +517,20 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
     res.status(422).json({
       error: "Provider does not have a verified Razorpay linked account registered on the platform.",
     });
+    return;
+  }
+
+  const [claimedPayment] = await db
+    .update(paymentsTable)
+    .set({ escrowStatus: "in_progress", updatedAt: new Date() })
+    .where(and(
+      eq(paymentsTable.id, payment.id),
+      eq(paymentsTable.escrowStatus, "held"),
+      eq(paymentsTable.milestonesCompleted, 0)
+    ))
+    .returning();
+  if (!claimedPayment) {
+    res.status(409).json({ error: "A payout has already started or the payment state has changed." });
     return;
   }
 
@@ -522,8 +563,9 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
     }
     transferId = transferItem.id;
   } catch {
+    console.error(`[CRITICAL] Razorpay transfer outcome is unknown for payment ${payment.id}; payout remains locked for reconciliation.`);
     res.status(502).json({
-      error: "Razorpay Route transfer failed. Funds status has not been marked released.",
+      error: "Razorpay transfer could not be confirmed. Payout is locked for reconciliation; contact support before retrying.",
     });
     return;
   }
@@ -537,8 +579,16 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
           milestonesCompleted: payment.totalMilestones,
           updatedAt: new Date(),
         })
-        .where(and(eq(paymentsTable.id, payment.id), eq(paymentsTable.requirementId, requirementId)))
+        .where(and(
+          eq(paymentsTable.id, payment.id),
+          eq(paymentsTable.requirementId, requirementId),
+          eq(paymentsTable.escrowStatus, "in_progress"),
+          eq(paymentsTable.milestonesCompleted, 0)
+        ))
         .returning();
+      if (!pmt) {
+        throw new Error("Payment state changed after the Razorpay transfer; manual reconciliation is required.");
+      }
 
       await tx
         .update(requirementsTable)
@@ -587,6 +637,14 @@ router.post("/requirements/:requirementId/payment/submit-proof", requireAuth, as
   const [payment] = await db.select().from(paymentsTable).where(eq(paymentsTable.requirementId, requirementId));
   if (!payment) { res.status(404).json({ error: "Payment not found" }); return; }
   if (payment.providerId !== req.user!.userId) { res.status(403).json({ error: "Forbidden" }); return; }
+  if (payment.escrowStatus !== "held" && payment.escrowStatus !== "in_progress") {
+    res.status(409).json({ error: "Work proof can only be submitted after escrow funds are captured." });
+    return;
+  }
+  if (parsed.data.milestoneNumber > payment.totalMilestones) {
+    res.status(400).json({ error: "Milestone number exceeds the number of contracted milestones." });
+    return;
+  }
 
   const [proof] = await db.insert(workProofsTable).values({
     requirementId,
@@ -634,15 +692,40 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
     res.status(409).json({ error: `Cannot approve milestone: payment status is currently '${payment.escrowStatus}'` });
     return;
   }
+  if (payment.escrowStatus === "in_progress" && payment.milestonesCompleted === 0) {
+    res.status(409).json({ error: "A payment release is already in progress." });
+    return;
+  }
 
   const [proof] = await db.select().from(workProofsTable).where(
     and(eq(workProofsTable.id, parsed.data.workProofId), eq(workProofsTable.requirementId, requirementId))
   );
   if (!proof) { res.status(404).json({ error: "Work proof not found" }); return; }
+  if (proof.paymentId !== payment.id || proof.providerId !== payment.providerId) {
+    res.status(409).json({ error: "Work proof is not associated with this payment and provider." });
+    return;
+  }
+  if (proof.milestoneNumber > payment.totalMilestones) {
+    res.status(400).json({ error: "Milestone number exceeds the number of contracted milestones." });
+    return;
+  }
 
   if (proof.buyerApproved) {
     res.status(400).json({ error: "This milestone proof has already been approved." });
     return;
+  }
+  if (parsed.data.approved) {
+    const [approvedMilestone] = await db.select({ id: workProofsTable.id })
+      .from(workProofsTable)
+      .where(and(
+        eq(workProofsTable.paymentId, payment.id),
+        eq(workProofsTable.milestoneNumber, proof.milestoneNumber),
+        eq(workProofsTable.buyerApproved, true)
+      ));
+    if (approvedMilestone) {
+      res.status(409).json({ error: "This milestone has already been approved and paid." });
+      return;
+    }
   }
 
   let transferId: string | undefined;
@@ -661,7 +744,11 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
     }
 
     const netTotalPaise = Math.round(Number(payment.netToProvider) * 100);
-    const amountInPaise = Math.round(netTotalPaise / Math.max(payment.totalMilestones, 1));
+    const amountInPaise = computeMilestonePayoutPaise(
+      netTotalPaise,
+      payment.totalMilestones,
+      proof.milestoneNumber
+    );
 
     try {
       const transfer = await rzp.client.payments.transfer(payment.upiTransactionId!, {

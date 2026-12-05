@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { eq, and, desc, count, min, sql, ilike, or } from "drizzle-orm";
+import { eq, and, desc, count, min, sql, ilike, or, isNull } from "drizzle-orm";
 import { db, requirementsTable, categoriesTable, usersTable, bidsTable, reviewsTable, providerSubscriptionsTable, paymentsTable } from "@omnibid/db";
 import { CreateRequirementBody, ListRequirementsQueryParams, AcceptBidBody } from "@omnibid/api-zod";
 import { requireAuth, optionalAuth } from "../middlewares/auth";
@@ -136,13 +136,22 @@ router.post("/requirements", requireAuth, async (req, res): Promise<void> => {
   }
 
   const { categoryId, title, description, customData, city, state, pincode, maxBudget, deadlineHours, attachmentUrl, isRecurring, recurringInterval } = parsed.data;
+  const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
+  if (!buyer) {
+    res.status(404).json({ error: "User not found" });
+    return;
+  }
+  if (!["buyer", "both", "retail_buyer", "enterprise_buyer"].includes(buyer.role)) {
+    res.status(403).json({ error: "Only buyer accounts can post requirements." });
+    return;
+  }
+
   const pd = parsed.data as { isMegaProject?: boolean; isSyndicate?: boolean; jugaadMode?: boolean };
   const auctionEndsAt = new Date(Date.now() + deadlineHours * 60 * 60 * 1000);
   const isHighTicket = maxBudget > 10000;
   const depositAmount = isHighTicket ? String(Math.round(maxBudget * 0.1)) : null;
 
   // Auto set two_envelope for high-budget enterprise requirements
-  const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
   const isEnterprise = buyer?.role === "enterprise_buyer";
   const bidType: "standard" | "two_envelope" = (isEnterprise && maxBudget >= 100000) ? "two_envelope" : "standard";
 
@@ -430,6 +439,8 @@ router.get("/requirements/:id", optionalAuth, async (req, res): Promise<void> =>
     const [sub] = await db.select().from(providerSubscriptionsTable).where(eq(providerSubscriptionsTable.providerId, b.providerId));
     const isTwoEnvelope = requirement.bidType === "two_envelope";
     const isMyBid = req.user?.userId === b.providerId;
+    const canViewEnvelopeA =
+      isMyBid || requirement.buyerId === req.user?.userId || isAdminUser;
     const isApproved = b.status === "envelope_a_approved" || b.status === "accepted";
     const hideFinancial = isTwoEnvelope && !isMyBid && !isApproved && !isAdminUser;
     const bidAmount = hideFinancial ? 0 : Number(b.bidAmount);
@@ -447,7 +458,7 @@ router.get("/requirements/:id", optionalAuth, async (req, res): Promise<void> =>
       estimatedCompletion: b.estimatedCompletion,
       executorType: b.executorType,
       subcontractorName: shouldMaskIdentity ? null : b.subcontractorName,
-      envelopeAUrl: b.envelopeAUrl,
+      envelopeAUrl: canViewEnvelopeA ? b.envelopeAUrl : null,
       crewSizeOffered: b.crewSizeOffered,
       isBackhaul: b.isBackhaul,
       bidSource: b.bidSource,
@@ -478,12 +489,9 @@ router.get("/requirements/:id", optionalAuth, async (req, res): Promise<void> =>
     buyer: {
       id: buyer.id,
       name: buyer.name,
-      email: buyer.email,
-      phone: buyer.phone,
       role: buyer.role,
       city: buyer.city,
       state: buyer.state,
-      pincode: buyer.pincode,
       avatarUrl: buyer.avatarUrl,
       trustScore: buyer.trustScore,
       isVerified: buyer.isVerified,
@@ -509,8 +517,28 @@ router.post("/requirements/:id/cancel", requireAuth, async (req, res): Promise<v
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, id));
   if (!requirement) { res.status(404).json({ error: "Not found" }); return; }
   if (requirement.buyerId !== req.user!.userId) { res.status(403).json({ error: "Forbidden" }); return; }
+  if (requirement.status !== "open" || requirement.winningBidId) {
+    res.status(409).json({ error: "Only open requirements without an awarded bid can be cancelled." });
+    return;
+  }
+  const [payment] = await db.select().from(paymentsTable).where(eq(paymentsTable.requirementId, id));
+  if (payment) {
+    res.status(409).json({ error: "A requirement with an existing payment cannot be cancelled; use the payment dispute workflow." });
+    return;
+  }
   const prevStatus = requirement.status;
-  const [updated] = await db.update(requirementsTable).set({ status: "cancelled" }).where(eq(requirementsTable.id, id)).returning();
+  const [updated] = await db.update(requirementsTable)
+    .set({ status: "cancelled" })
+    .where(and(
+      eq(requirementsTable.id, id),
+      eq(requirementsTable.status, "open"),
+      isNull(requirementsTable.winningBidId)
+    ))
+    .returning();
+  if (!updated) {
+    res.status(409).json({ error: "This requirement has already been awarded, cancelled, or closed." });
+    return;
+  }
   const [cat] = await db.select().from(categoriesTable).where(eq(categoriesTable.id, updated.categoryId));
   const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, updated.buyerId));
   recordRequirementActivity({
@@ -536,29 +564,58 @@ router.post("/requirements/:id/accept-bid", requireAuth, async (req, res): Promi
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, id));
   if (!requirement) { res.status(404).json({ error: "Not found" }); return; }
   if (requirement.buyerId !== req.user!.userId) { res.status(403).json({ error: "Forbidden" }); return; }
+  if (requirement.status !== "open") {
+    res.status(409).json({ error: "This requirement is no longer accepting a winning bid." });
+    return;
+  }
 
   const [bid] = await db.select().from(bidsTable).where(eq(bidsTable.id, parsed.data.bidId));
   if (!bid) { res.status(404).json({ error: "Bid not found" }); return; }
+  if (bid.requirementId !== id) {
+    res.status(400).json({ error: "Bid does not belong to this requirement." });
+    return;
+  }
+  if (bid.providerId === requirement.buyerId) {
+    res.status(400).json({ error: "A buyer cannot accept their own bid." });
+    return;
+  }
+  if (Number(bid.bidAmount) > Number(requirement.maxBudget)) {
+    res.status(409).json({ error: "Bid exceeds the requirement's maximum budget and cannot be accepted." });
+    return;
+  }
+  const eligibleBidStatuses = requirement.bidType === "two_envelope"
+    ? ["envelope_a_approved"]
+    : ["active"];
+  if (!eligibleBidStatuses.includes(bid.status)) {
+    res.status(409).json({ error: "Only an active, eligible bid can be accepted." });
+    return;
+  }
 
   // Check if a payment already exists
   const [existingPayment] = await db.select().from(paymentsTable).where(eq(paymentsTable.requirementId, id));
+  if (existingPayment) {
+    res.status(409).json({ error: "A payment workflow already exists for this requirement." });
+    return;
+  }
 
   const prevStatus = requirement.status;
-  await db.update(bidsTable).set({ status: "accepted" }).where(eq(bidsTable.id, parsed.data.bidId));
-  await db.update(bidsTable).set({ status: "rejected" }).where(and(eq(bidsTable.requirementId, id), sql`${bidsTable.id} != ${parsed.data.bidId}`));
-  const [updated] = await db.update(requirementsTable)
-    .set({ status: "accepted", winningBidId: parsed.data.bidId })
-    .where(eq(requirementsTable.id, id))
-    .returning();
+  const award = await db.transaction(async (tx) => {
+    const [updatedRequirement] = await tx.update(requirementsTable)
+      .set({ status: "accepted", winningBidId: parsed.data.bidId })
+      .where(and(eq(requirementsTable.id, id), eq(requirementsTable.status, "open")))
+      .returning();
+    if (!updatedRequirement) return null;
 
-  if (!existingPayment) {
+    await tx.update(bidsTable).set({ status: "accepted" }).where(eq(bidsTable.id, parsed.data.bidId));
+    await tx.update(bidsTable).set({ status: "rejected" }).where(and(eq(bidsTable.requirementId, id), sql`${bidsTable.id} != ${parsed.data.bidId}`));
+
     // Integer-paise calculation (buyer pays bid + 2% platform fee; contractor receives bid minus estimated TDS above ₹30,000 — NEEDS PROFESSIONAL REVIEW)
     const totalPaise = Math.round(Number(bid.bidAmount) * 100);
     const platformFeePaise = Number((BigInt(totalPaise) * 200n + 5000n) / 10000n);
     const tdsPaise = totalPaise > 3_000_000 ? Number((BigInt(totalPaise) * 200n + 5000n) / 10000n) : 0;
     const netToProviderPaise = Math.max(0, totalPaise - tdsPaise);
 
-    await db.insert(paymentsTable).values({
+    await tx.insert(paymentsTable).values({
       requirementId: id,
       bidId: parsed.data.bidId,
       buyerId: req.user!.userId,
@@ -575,7 +632,13 @@ router.post("/requirements/:id/accept-bid", requireAuth, async (req, res): Promi
       upiTransactionId: null,
       totalMilestones: Math.max(1, extractMilestones(requirement.customData).length),
     });
+    return updatedRequirement;
+  });
+  if (!award) {
+    res.status(409).json({ error: "This requirement has already been awarded or closed." });
+    return;
   }
+  const updated = award;
 
   await notifyUser(bid.providerId, "bid_accepted", `Your bid for "${requirement.title}" was accepted! Contact the buyer to proceed.`, { requirementId: id, bidId: parsed.data.bidId });
 

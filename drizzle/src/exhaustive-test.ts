@@ -6,7 +6,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Disable TLS verification globally for self-signed certificates
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 // 1. Synchronously load root .env variables BEFORE importing database modules
 const rootEnvPath = path.resolve(__dirname, "../../.env");
