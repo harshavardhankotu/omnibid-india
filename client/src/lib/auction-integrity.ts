@@ -277,6 +277,9 @@ export interface QuoteComparisonRow {
   isL1: boolean;
   isFinancialHidden: boolean;
   isIdentityMasked: boolean;
+  providerQuoteCount: number;
+  providerQuoteSequence: number;
+  isLatestFromProvider: boolean;
   savingsVsBudgetInr: number | null;
   savingsVsBudgetPct: number | null;
   deltaVsL1Inr: number | null;
@@ -284,8 +287,18 @@ export interface QuoteComparisonRow {
 }
 
 /**
+ * Counts unique non-masked suppliers across quote comparison rows.
+ * Returns null if all rows have masked identities (to avoid leaking multiplicity).
+ */
+export function countUniqueVisibleSuppliers(rows: QuoteComparisonRow[]): number | null {
+  const unmasked = rows.filter((r) => !r.isIdentityMasked && Boolean(r.bid.providerId));
+  if (unmasked.length === 0) return null;
+  return new Set(unmasked.map((r) => r.bid.providerId)).size;
+}
+
+/**
  * Ranks bids for a reverse auction quote comparison matrix while enforcing
- * sealed-bid and two-envelope visibility rules.
+ * sealed-bid and two-envelope visibility rules and tracking duplicate-provider revisions.
  */
 export function buildQuoteComparisonRows(params: {
   bids: ComparableBidInput[];
@@ -311,6 +324,33 @@ export function buildQuoteComparisonRows(params: {
       };
     });
 
+  // Track chronological revisions strictly for unmasked bids with a known providerId
+  const bidsByProvider = new Map<string, ComparableBidInput[]>();
+  for (const item of normalized) {
+    if (item.isIdentityMasked || !item.bid.providerId) continue;
+    const list = bidsByProvider.get(item.bid.providerId) ?? [];
+    list.push(item.bid);
+    bidsByProvider.set(item.bid.providerId, list);
+  }
+  const providerMetaByBidId = new Map<
+    string,
+    { count: number; sequence: number; isLatest: boolean }
+  >();
+  for (const list of bidsByProvider.values()) {
+    const ordered = [...list].sort((a, b) => {
+      const tDiff = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      if (tDiff !== 0) return tDiff;
+      return a.id.localeCompare(b.id);
+    });
+    ordered.forEach((b, i) => {
+      providerMetaByBidId.set(b.id, {
+        count: ordered.length,
+        sequence: i + 1,
+        isLatest: i === ordered.length - 1,
+      });
+    });
+  }
+
   const revealed = normalized
     .filter((item) => !item.isFinancialHidden)
     .sort((a, b) => {
@@ -335,6 +375,7 @@ export function buildQuoteComparisonRows(params: {
       l1Amount != null && l1Amount > 0
         ? Number((((amount - l1Amount) / l1Amount) * 100).toFixed(1))
         : null;
+    const meta = providerMetaByBidId.get(item.bid.id);
 
     return {
       bid: item.bid,
@@ -343,6 +384,9 @@ export function buildQuoteComparisonRows(params: {
       isL1: idx === 0,
       isFinancialHidden: false,
       isIdentityMasked: item.isIdentityMasked,
+      providerQuoteCount: meta?.count ?? 1,
+      providerQuoteSequence: meta?.sequence ?? 1,
+      isLatestFromProvider: meta?.isLatest ?? true,
       savingsVsBudgetInr,
       savingsVsBudgetPct,
       deltaVsL1Inr,
@@ -350,25 +394,35 @@ export function buildQuoteComparisonRows(params: {
     };
   });
 
-  const hiddenRows: QuoteComparisonRow[] = hidden.map((item) => ({
-    bid: item.bid,
-    rankIndex: null,
-    rankLabel: "Sealed",
-    isL1: false,
-    isFinancialHidden: true,
-    isIdentityMasked: item.isIdentityMasked,
-    savingsVsBudgetInr: null,
-    savingsVsBudgetPct: null,
-    deltaVsL1Inr: null,
-    deltaVsL1Pct: null,
-  }));
+  const hiddenRows: QuoteComparisonRow[] = hidden.map((item) => {
+    const meta = providerMetaByBidId.get(item.bid.id);
+    return {
+      bid: item.bid,
+      rankIndex: null,
+      rankLabel: "Sealed",
+      isL1: false,
+      isFinancialHidden: true,
+      isIdentityMasked: item.isIdentityMasked,
+      providerQuoteCount: meta?.count ?? 1,
+      providerQuoteSequence: meta?.sequence ?? 1,
+      isLatestFromProvider: meta?.isLatest ?? true,
+      savingsVsBudgetInr: null,
+      savingsVsBudgetPct: null,
+      deltaVsL1Inr: null,
+      deltaVsL1Pct: null,
+    };
+  });
 
   return [...revealedRows, ...hiddenRows];
 }
 
-function escapeCsvCell(val: string | number | null | undefined): string {
-  const s = String(val ?? "");
-  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
+export function escapeCsvCell(val: string | number | null | undefined): string {
+  if (val == null) return "";
+  let s = String(val);
+  if (typeof val === "string" && /^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (s.includes(",") || s.includes('"') || s.includes("\n") || s.includes("\r")) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -382,6 +436,7 @@ export function generateQuoteComparisonCsv(
   const header = [
     "Rank",
     "Supplier",
+    "Quote Revision",
     "City",
     "KYC Status",
     "Trust Score",
@@ -399,6 +454,11 @@ export function generateQuoteComparisonCsv(
   const dataRows = rows.map((row) => [
     row.rankLabel,
     row.bid.providerName,
+    row.isIdentityMasked
+      ? "Sealed"
+      : row.providerQuoteCount > 1
+      ? `${row.isLatestFromProvider ? "Latest" : "Earlier"} (${row.providerQuoteSequence}/${row.providerQuoteCount})`
+      : "Single Quote",
     row.isIdentityMasked ? "Masked" : row.bid.providerCity || "India",
     row.bid.providerIsVerified ? "Verified" : "Pending",
     row.bid.providerTrustScore ?? 0,
@@ -414,7 +474,7 @@ export function generateQuoteComparisonCsv(
   ]);
 
   return [
-    [`Requirement: ${requirementTitle}`],
+    ["Requirement", requirementTitle],
     header,
     ...dataRows,
   ]

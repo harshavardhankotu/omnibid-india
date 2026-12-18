@@ -15,7 +15,11 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "@/lib/auth";
 import { useToast } from "@/hooks/use-toast";
-import { buildQuoteComparisonRows, type ComparableBidInput } from "@/lib/auction-integrity";
+import {
+  buildQuoteComparisonRows,
+  countUniqueVisibleSuppliers,
+  type ComparableBidInput,
+} from "@/lib/auction-integrity";
 import {
   getGetRequirementQueryKey,
   useAcceptBid,
@@ -109,6 +113,10 @@ export default function QuoteComparisonPage() {
   }, [reqDetail, isTwoEnvelope, isOwner]);
 
   const l1Row = comparisonRows.find((r) => r.isL1 && !r.isFinancialHidden) ?? null;
+  const uniqueSupplierCount = useMemo(
+    () => countUniqueVisibleSuppliers(comparisonRows),
+    [comparisonRows]
+  );
 
   const handleSelectAuction = (nextId: string) => {
     setSelectedId(nextId);
@@ -281,6 +289,11 @@ export default function QuoteComparisonPage() {
                 <div className="text-xs text-muted-foreground">Comparable Quotes</div>
                 <div className="text-xl font-bold text-foreground mt-1">
                   {comparisonRows.length} {comparisonRows.length === 1 ? "bid" : "bids"}
+                  {uniqueSupplierCount != null && uniqueSupplierCount < comparisonRows.length && (
+                    <span className="text-sm font-medium text-muted-foreground ml-1.5">
+                      · {uniqueSupplierCount} {uniqueSupplierCount === 1 ? "supplier" : "suppliers"}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

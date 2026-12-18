@@ -1,16 +1,16 @@
 # OmniBid India — Prioritized Next Steps & Pilot Launch Checklist
 
 **Date:** 2026-12-18  
-**Current State:** All 10 initial audit remediations plus 15 code/UI/truthfulness fixes from this audit pass (including `GET /api/bids/:id`, fixed `/marketplace` and `/escrow/checkout/:bidId` data fetching, `vendorQualificationRequired` parsing, sealed `smart-match`/`negotiations` privacy, durable dispute proposals, PAN/GSTIN validation, milestone race protection, and product-copy alignment) are implemented and verified locally. **Changes are local to `/app/applet` (unpushed, undeployed, without a live PostgreSQL instance or live Razorpay account).**
+**Current State:** Prior audit/pilot remediations are pushed on GitHub `main` (`80185ee055d594eacaa3633d6054a1ec272f277c`), while the final cross-check fixes—root `tsx` CI resolution for Step 6 (`npm run schema:check` / Run `#18` `50287279808`), Vizag Quote Comparison Matrix duplicate-provider disambiguation (`Latest` vs `Earlier quote`, `4 quotes · 2 suppliers`), CSV formula-injection neutralization, and Sponsored Partners copy honesty—reside locally in `/app/applet` (**unpushed, undeployed, without a live PostgreSQL instance or live Razorpay account**).
 
 ---
 
 ## Prioritized Remediation & Launch Roadmap
 
 ### P0 — Blocking Infrastructure & Release Integrity (Do Before Any Real User Traffic)
-1. **Persist & Push AI Studio Workspace Changes to GitHub**
+1. **Push Post-`80185ee0` CI & Quote Matrix Fixes to GitHub `main`**
    - *Owner*: Engineering Lead
-   - *Action*: Reconcile `/app/applet` changes onto a clean Git branch against `harshavardhankotu/omnibid-india` (`main`), commit all migrations (`0001`, `0002`, `rls_policies.sql`), code fixes, docs, and updated `.github/workflows/production.yml`, and verify GitHub Actions runs green end-to-end.
+   - *Action*: Push local `/app/applet` delta (`package.json`, `bun.lock`, Quote Comparison Matrix updates, `tests/unit/pilot_safeguards.test.ts`, and `docs/*`) onto `harshavardhankotu/omnibid-india` (`main`), and verify GitHub Actions passes Step 6 (`schema:check`) through Step 11.
    - *Acceptance*: Green GitHub Actions run (`schema:check`, `typecheck`, `build`, `npm test`, `master-audit.ts`, `bun audit --prod --audit-level=critical`).
 2. **Provision Managed PostgreSQL + Apply Canonical Migrations & RLS**
    - *Owner*: DevOps / Backend Lead

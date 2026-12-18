@@ -7,12 +7,9 @@
 ## 1. Phase 1 — Repository Reconciliation & Verification
 
 ### 1.1 Working Tree vs. GitHub `main`
-- **GitHub `main` HEAD verified**: `harshavardhankotu/omnibid-india` @ `6b93635e739476db4861d83acb87d7661251457d` (`2026-12-18T02:43:11Z`, `"feat(gemini): improve error classification and fallback handling"`).
-- **Local workspace state**: No `.git` metadata is present in `/app/applet`. Git blob SHA-1 comparison against commit `6b93635` shows:
-  - **316 files identical** to `6b93635` (including all 5 files introduced in `6b93635`: `server/src/lib/gemini.ts`, `server/src/routes/market.ts`, `server/src/services/government-tenders.service.ts`, `server/src/services/social-insights.service.ts`, `tests/unit/government_tenders.test.ts`).
-  - **52+ files modified locally** relative to `6b93635` implementing the 10 audit remediations plus pilot safeguards.
-  - **12+ files created locally** (not on GitHub `main` at `6b93635`), including `docs/OPERATIONS_AND_COMPLIANCE.md`, `docs/PHASE_2_PILOT_READINESS.md`, `docs/OMNIBID_FULL_AUDIT.md`, `docs/OMNIBID_PRODUCT_STRATEGY.md`, `docs/OMNIBID_NEXT_STEPS.md`, `drizzle/migrations/0001_canonical_schema.sql`, `drizzle/migrations/0002_payouts_ledger_security.sql`, `drizzle/src/schema/escrow_ledger.ts`, `scripts/check-schema-sync.ts`, `tests/unit/audit_10_remediations.test.ts`, and `tests/unit/pilot_safeguards.test.ts` (plus real HTTP checks replacing the empty `tests/api/health.test.ts` stub).
-  - **4 files present on `6b93635` only** (absent locally): `pnpm-lock.yaml`, `client/.env.example`, `server/.env.example`, `affiliate-suite/.env.example`.
+- **GitHub `main` HEAD verified**: `harshavardhankotu/omnibid-india` @ `80185ee055d594eacaa3633d6054a1ec272f277c` (`2026-12-18T11:37:16Z`).
+- **Local workspace state**: No `.git` metadata is present in `/app/applet`. Git blob SHA-1 comparison against `80185ee0` shows all 380 core audit/pilot files from `6b93635..80185ee0` were pushed to `80185ee0`, while `pnpm-lock.yaml`, `client/.env.example`, `server/.env.example`, and `affiliate-suite/.env.example` exist on remote only.
+- **Post-`80185ee0` local-only delta (UNPUSHED, UNDEPLOYED)**: `package.json`, `bun.lock`, `client/src/lib/auction-integrity.ts`, `client/src/components/boq-comparative-matrix.tsx`, `client/src/pages/quote-comparison.tsx`, `client/src/pages/requirement-detail.tsx`, `tests/unit/pilot_safeguards.test.ts`, and `docs/*`.
 
 ### 1.2 Verification Matrix of Claimed Audit Remediations
 
@@ -27,15 +24,12 @@
 | 7 | Canonical DB schema & SQL migrations | `server/src/db/schema.ts` re-exports from `@omnibid/db/schema`; `scripts/check-schema-sync.ts` (`npm run schema:check`) | `0001_canonical_schema.sql`, `0002_payouts_ledger_security.sql` | `tests/unit/audit_10_remediations.test.ts` (Case 7) |
 | 8 | Notification ownership enforcement | `server/src/routes/notifications.ts` (`and(eq(userId, ...), inArray(id, ...))` + UUID validation) | `notificationsTable` | `tests/unit/audit_10_remediations.test.ts` (Case 8) |
 | 9 | Remove deterministic VAPID fallback | `server/src/services/auto-bootstrap.ts` (EC P-256 validation, required env in prod, random ephemeral dev keys) | `pushSubscriptionsTable` | `tests/unit/audit_10_remediations.test.ts` (Case 9) |
-| 10 | CI workflow & security/schema gates | `.github/workflows/production.yml` (`oven-sh/setup-bun@v2`, `bun install --frozen-lockfile`, schema/typecheck/build/test/audit `--prod --audit-level=critical`) | N/A | `tests/unit/audit_10_remediations.test.ts` (Case 10) |
+| 10 | CI workflow & security/schema gates | `.github/workflows/production.yml` (`oven-sh/setup-bun@v2`, `bun install --frozen-lockfile`, schema/typecheck/build/test/audit `--prod --audit-level=critical`), root `package.json` `tsx` | N/A | `tests/unit/audit_10_remediations.test.ts` (Case 10) |
 
-### 1.3 Root Cause of Failed GitHub Actions Run (`50211586565`)
-- **Failure observed on `main` (`6b93635`)**: GitHub Actions Run `#16` (`50211586565`) failed at Step 5 (`Install Monorepo Dependencies`) running `pnpm install --dangerously-allow-all-builds` with `pnpm/action-setup@v3` (pnpm v11):
-  1. **Missing `pnpm-workspace.yaml`**: `main` declares workspace packages via npm/bun `"workspaces"` in root `package.json`, while `pnpm` v11 refuses workspace resolution without `pnpm-workspace.yaml`.
-  2. **Stale `pnpm-lock.yaml`**: Contained old catalog/lockfile v9.0 references incompatible with current package manifests.
-  3. **Secondary latent CI break on `main`**: Step 11 in `main` ran `python -m py_compile affiliate-suite/*.py`, but `affiliate-suite/` on `main` contained only `.env.example` (no `.py` files).
-- **Local remediation status**: `.github/workflows/production.yml` in the workspace has been rewritten to `oven-sh/setup-bun@v2` + `bun install --frozen-lockfile`, removed the nonexistent `affiliate-suite/*.py` step, and runs `schema:check`, `typecheck`, `build`, `npm test`, `master-audit.ts`, and `bun audit --prod --audit-level=critical`.
-- **Verification**: `bun install --frozen-lockfile --dry-run` succeeds locally (`exit 0`), `npm test` passes **28 test files (`213` tests)** with `tests/integration/business-logic.test.ts` (**4 live-Postgres tests**) cleanly skipped offline, and `master-audit.ts` passes **30/30**. Re-running GitHub Actions requires committing and pushing these workspace changes to GitHub.
+### 1.3 Root Cause of Failed GitHub Actions Runs (`50211586565` & `50287279808`)
+- **Run `#16` (`50211586565` on `6b93635`)**: Failed at Step 5 (`pnpm install --dangerously-allow-all-builds`) due to missing `pnpm-workspace.yaml` and stale `pnpm-lock.yaml`; resolved on `80185ee0` by switching to `oven-sh/setup-bun@v2` + `bun install --frozen-lockfile`.
+- **Run `#18` (`50287279808` on `80185ee0`)**: Steps 1–5 (`bun install --frozen-lockfile`) succeeded, then **Step 6 (`Verify Schema Canonicalization & Migrations Sync` -> `npm run schema:check`) failed**, skipping Steps 7–11. Root cause verified locally: root `package.json` omitted `"tsx"` from `devDependencies` (declaring it only inside workspace subpackages), so `bun install --frozen-lockfile` did not populate `node_modules/.bin/tsx` and `PATH="./node_modules/.bin:/usr/bin:/bin" npm run schema:check` exited `127` (`tsx: not found`).
+- **Local remediation & verification**: Added `"tsx": "^4.21.0"` to root `package.json` `devDependencies` and updated `bun.lock`. With restricted `PATH="./node_modules/.bin:/usr/bin:/bin"` (excluding `/usr/local/bin/tsx`), `bun install --frozen-lockfile --dry-run`, `npm run schema:check`, `npm run typecheck`, `npm run build`, `npm test` (**28 files / 214 passed**, `tests/integration/business-logic.test.ts` **4 tests skipped** offline), `npx --no-install tsx server/src/scripts/master-audit.ts` (**30/30 passed**), and `bun audit --prod --audit-level=critical` (`0` critical) all pass locally. Remote GitHub Actions re-verification requires pushing these local commits to `main`.
 
 ### 1.4 Dependency Advisory Triage (`37 -> 32` Advisories; `0` Critical in Prod)
 After inspecting all 37 `bun audit` advisories, **safe, backwards-compatible upgrades** were applied cleanly (`server/package.json` `esbuild` `0.27.3 -> ^0.28.2` + `bun update cross-spawn terser postcss-selector-parser esbuild`), clearing **5 advisories** with zero breaking changes:

@@ -3,6 +3,8 @@ import { Link } from "wouter";
 import type { Bid } from "@omnibid/api-client-react";
 import {
   buildQuoteComparisonRows,
+  countUniqueVisibleSuppliers,
+  escapeCsvCell,
   extractBoqItems,
   extractBoqQuotesMap,
   generateQuoteComparisonCsv,
@@ -33,15 +35,7 @@ type BidWithBoq = Bid & {
   isIdentityMasked?: boolean;
 };
 
-type QuoteFilterMode = "all" | "verified" | "self";
-
-function csvEscape(val: string | number): string {
-  const s = String(val ?? "");
-  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
-}
+type QuoteFilterMode = "all" | "latest" | "verified" | "self";
 
 export function BoqComparativeMatrix({
   requirementTitle,
@@ -107,9 +101,20 @@ export function BoqComparativeMatrix({
     [bids, maxBudget, isTwoEnvelope, isOwner]
   );
 
+  const uniqueSupplierCount = useMemo(
+    () => countUniqueVisibleSuppliers(allComparisonRows),
+    [allComparisonRows]
+  );
+
+  const hasDuplicateProviderQuotes = useMemo(
+    () => allComparisonRows.some((r) => !r.isIdentityMasked && r.providerQuoteCount > 1),
+    [allComparisonRows]
+  );
+
   const filteredComparisonRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return allComparisonRows.filter((row) => {
+      if (filterMode === "latest" && !row.isLatestFromProvider) return false;
       if (filterMode === "verified" && !row.bid.providerIsVerified) return false;
       if (filterMode === "self" && row.bid.executorType === "partial") return false;
       if (!q) return true;
@@ -174,6 +179,9 @@ export function BoqComparativeMatrix({
               <CardDescription className="text-xs mt-1 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
                 <span>
                   {allComparisonRows.length} {allComparisonRows.length === 1 ? "quote" : "quotes"}
+                  {uniqueSupplierCount != null
+                    ? ` · ${uniqueSupplierCount} ${uniqueSupplierCount === 1 ? "supplier" : "suppliers"}`
+                    : ""}
                 </span>
                 {l1Row && (
                   <>
@@ -216,7 +224,7 @@ export function BoqComparativeMatrix({
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 border-t border-border/60">
-            <div className="inline-flex items-center gap-1 p-1 bg-muted/70 rounded-lg w-fit">
+            <div className="inline-flex items-center gap-1 p-1 bg-muted/70 rounded-lg w-fit flex-wrap">
               <button
                 type="button"
                 onClick={() => setFilterMode("all")}
@@ -229,6 +237,20 @@ export function BoqComparativeMatrix({
               >
                 All ({allComparisonRows.length})
               </button>
+              {hasDuplicateProviderQuotes && uniqueSupplierCount != null && (
+                <button
+                  type="button"
+                  onClick={() => setFilterMode("latest")}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    filterMode === "latest"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                  data-testid="filter-quotes-latest"
+                >
+                  Latest / Supplier ({uniqueSupplierCount})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setFilterMode("verified")}
@@ -343,7 +365,7 @@ export function BoqComparativeMatrix({
                         </td>
 
                         <td className="px-3 py-2.5 align-top">
-                          <div className="font-semibold text-foreground flex items-center gap-1.5">
+                          <div className="font-semibold text-foreground flex items-center gap-1.5 flex-wrap">
                             {bid.providerId && !row.isIdentityMasked ? (
                               <Link
                                 href={`/profile/${bid.providerId}`}
@@ -362,6 +384,19 @@ export function BoqComparativeMatrix({
                                 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
                                 aria-label="KYC Verified"
                               />
+                            )}
+                            {!row.isIdentityMasked && row.providerQuoteCount > 1 && (
+                              <span
+                                className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${
+                                  row.isLatestFromProvider
+                                    ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-800"
+                                    : "bg-muted text-muted-foreground border-border"
+                                }`}
+                              >
+                                {row.isLatestFromProvider
+                                  ? `Latest (${row.providerQuoteSequence}/${row.providerQuoteCount})`
+                                  : `Earlier quote (${row.providerQuoteSequence}/${row.providerQuoteCount})`}
+                              </span>
                             )}
                           </div>
                           <div className="text-[11px] text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-1.5">
@@ -523,7 +558,7 @@ export function BoqComparativeMatrix({
     ];
 
     const csv = [header, ...rows, totalRow]
-      .map((line) => line.map(csvEscape).join(","))
+      .map((line) => line.map(escapeCsvCell).join(","))
       .join("\n");
 
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });

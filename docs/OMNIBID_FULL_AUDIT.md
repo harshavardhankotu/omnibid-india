@@ -6,8 +6,9 @@
 
 **Reporting Epistemology:**
 - **VERIFIED**: Directly observed via command output, source file inspection, static build/typecheck, live local HTTP smoke check, or passing test execution in `/app/applet`.
-- **REPORTED**: Stated in prior repository reports or upstream commit metadata and reconciled against current source files.
-- **UNKNOWN / UNVERIFIED**: Live production PostgreSQL state, unpushed GitHub CI run, live Razorpay Route settlements, CA/RBI legal opinions, and rendered Chromium pixel/DOM layout (Playwright/Chromium/Firefox are absent in this container).
+- **REPORTED**: Stated in prior repository reports or upstream GitHub Actions metadata and reconciled against current source files.
+- **PARTIAL**: Implemented locally or in mock/test mode with unverified live production/external dependencies.
+- **MISSING / UNKNOWN**: Uninstalled tooling (Playwright/Chromium), unapplied staging Postgres migrations, or unpushed GitHub CI execution.
 
 ---
 
@@ -17,10 +18,10 @@
 | Field | Status / Observation | Evidence |
 |---|---|---|
 | Workspace Path | `/app/applet` | Verified via `pwd` |
-| `.git` Metadata | **Absent locally (`UNKNOWN` git commit locally)** | `ls -la .git` -> `No such file or directory` |
-| Reported GitHub `main` HEAD | `harshavardhankotu/omnibid-india` @ `6b93635e739476db4861d83acb87d7661251457d` (`2026-12-18T02:43:11Z`) | Documented in `docs/PHASE_2_PILOT_READINESS.md` & `AUDIT_REPORT.md` |
-| Local vs. Upstream State | **AI Studio local-only, UNPUSHED, UNDEPLOYED** | All audit remediations, pilot safeguards, `tests/unit/pilot_safeguards.test.ts`, `tests/api/health.test.ts`, and fixes from this audit reside solely in `/app/applet` |
-| Execution Mode Observed | Dev/test (`ALLOW_MOCK_DB` / Vitest mock DB when `DATABASE_URL` is absent) | Live Postgres tests (`tests/integration/business-logic.test.ts`, 4 tests) **SKIPPED** offline |
+| `.git` Metadata | **Absent locally (`UNKNOWN` local git branch/HEAD)** | `ls -la .git` -> `No such file or directory` |
+| Latest GitHub `main` HEAD Verified | `harshavardhankotu/omnibid-india` @ `80185ee055d594eacaa3633d6054a1ec272f277c` (`2026-12-18T11:37:16Z`) | Blob SHA-1 tree check: all prior audit/pilot changes from `6b93635..80185ee0` ARE pushed to `80185ee0`; 4 remote-only `.env.example`/`pnpm-lock.yaml` files are absent locally |
+| Post-`80185ee0` Local-Only Delta | **Unpushed & Undeployed in `/app/applet`** | Files modified only locally after `80185ee0`: `package.json`, `bun.lock`, `client/src/lib/auction-integrity.ts`, `client/src/components/boq-comparative-matrix.tsx`, `client/src/pages/quote-comparison.tsx`, `client/src/pages/requirement-detail.tsx`, `tests/unit/pilot_safeguards.test.ts`, and `docs/*` |
+| Execution Mode Observed | Dev/test (`in-memory-mock` when `DATABASE_URL` is absent) | Live Postgres tests (`tests/integration/business-logic.test.ts`, 4 tests) **SKIPPED** offline |
 
 ### A.2 File-by-File Verification of Prior Remediations & Pilot Safeguards
 
@@ -80,9 +81,15 @@
   - `compliance.tsx`, `provider-dashboard.tsx`, `new-bid.tsx`, `subscriptions.tsx`, `reverse-auction-faq.tsx`, `i18n.tsx`: Removed `"DigiLocker & GST Verified"`, `"100% Escrow Protected"`, `"Zero Dispute Guarantee"`, and `"Payments are simulated for MVP"` claims; replaced `compliance.tsx` GST placeholder with checksum-valid `"36ABCDE1234F1Z1"`.
   - `qa.tsx`: Replaced hardcoded `"Passed"` / `"All Systems Online"` and dead links with live `/health` probe and valid routes.
 
-### C.2 Live HTTP Verification (Restarted Server on `http://127.0.0.1:3000`)
+### C.2 Quote Comparison Matrix Cross-Check (`a0000000-0000-0000-0000-000000000004`)
+- **Live API Source (`GET /api/requirements/a0000000-0000-0000-0000-000000000004`) — VERIFIED**: Returns `maxBudget: 4200000`, `bidCount: 4`, `lowestBid: 3580000`, and 4 active bids from **2 suppliers** (`StarCrew Infra Agency` at ₹35,80,000 `-1h` and ₹38,90,000 `-14h`; `Ramesh Engineering Works` at ₹37,20,000 `-6h` and ₹40,50,000 `-24h`).
+- **Matrix Routes — VERIFIED (code + HTTP 200 SPA + unit parity)**: `/quote-comparison`, `/requirements/a0000000-0000-0000-0000-000000000004#quote-comparison-matrix`, and `/auction/a0000000-0000-0000-0000-000000000004?tab=quote-comparison` all render `BoqComparativeMatrix` backed by `buildQuoteComparisonRows`. (Note: `/auction/:id` requires sign-in to enter the War Room.)
+- **Fixes Applied in Cross-Check Pass**: Disambiguates duplicate supplier revisions (`4 quotes · 2 suppliers`, `Latest` vs `Earlier quote`, `Latest / Supplier` filter) strictly when `!isIdentityMasked`, neutralizes CSV formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`), and replaces `"Verified Partners"` / `"Pre-approved credit lines"` copy on `requirement-detail.tsx` with honest external partner link wording.
+
+### C.3 Live HTTP Verification (Server on `http://127.0.0.1:3000`)
 - `GET /health` -> **HTTP `200`** (`{"status":"ok","database":"in-memory-mock"}`) in local preview mode.
-- `GET /requirements`, `GET /hyderabad-civil-works`, `GET /quote-comparison` -> **HTTP `200`** SPA HTML responses.
+- `GET /requirements`, `GET /hyderabad-civil-works`, `GET /quote-comparison`, `GET /requirements/a0000000-0000-0000-0000-000000000004`, `GET /auction/a0000000-0000-0000-0000-000000000004?tab=quote-comparison` -> **HTTP `200`** SPA HTML responses.
+- `GET /api/requirements/a0000000-0000-0000-0000-000000000004` -> **HTTP `200`** JSON payload.
 
 ---
 
@@ -91,21 +98,22 @@
 ### D.1 Access Control, RLS, Input Validation & Dependency Exposure
 - **Supabase RLS & Grants (`drizzle/migrations/rls_policies.sql`)**: **VERIFIED in SQL**. `users` has `REVOKE ALL ON TABLE users FROM anon`, `REVOKE SELECT (password_hash)` from `anon, authenticated`, owner-scoped `USING (id = auth.uid())`, and safe `public_user_profiles` barrier view. `bids` enforces `(r.auction_type <> 'sealed' OR r.sealed_revealed = true)` and `two_envelope` checks in SQL RLS. `milestone_payouts` and `ledger_entries` revoke all `anon, authenticated` privileges. **Unapplied** to any live Postgres instance locally.
 - **Upload / Rate Limit / Transport Controls**: `server/src/app.ts` enforces `1mb` JSON body limit (`6mb` route-scoped for AI BOQ PDF/photo endpoints), `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `SlidingWindowRateLimiter` on AI routes, http/https proof URL checks, and constant-time HMAC verification (`webhooks.ts`, `requireAdminOrCronSecret`).
-- **Migrations, Backups & Operations (`docs/OPERATIONS_AND_COMPLIANCE.md`)**: Versioned SQL (`0001`, `0002`, `rls_policies.sql`), pre-DDL snapshot instructions, and SQL queries for recovering `reconciliation_required` payouts are documented; live backup/restore drills remain **UNVERIFIED**.
+- **Migrations, Backups & Operations (`docs/OPERATIONS_AND_COMPLIANCE.md`)**: Versioned SQL (`0001`, `0002`, `rls_policies.sql`), pre-DDL snapshot instructions, and SQL queries for recovering `reconciliation_required` payouts are documented; live backup/restore drills remain **UNKNOWN / UNVERIFIED**.
+- **CI Run `#18` (`50287279808`) Diagnosis & Fix**: On `80185ee0`, Step 6 (`npm run schema:check` -> `tsx scripts/check-schema-sync.ts`) failed after `bun install --frozen-lockfile` because root `package.json` omitted `"tsx"` from `devDependencies` (reproduced locally via `PATH="./node_modules/.bin:/usr/bin:/bin" npm run schema:check` -> `tsx: not found`). Added `"tsx": "^4.21.0"` to root `devDependencies` and updated `bun.lock`; verified locally with restricted `PATH`. Remote GitHub Actions re-run remains **UNKNOWN** until pushed.
 - **Dependency Audit (`bun audit` vs `bun audit --prod`)**:
-  - `bun audit --prod --audit-level=critical`: **0 critical vulnerabilities** (`exit 0`).
-  - `bun audit --prod`: **1 direct high advisory** (`zod@3.25.76` `<4.6.6`, `GHSA-mrhx-c7xc-m3w5` DoS on crafted schema collections, mitigated partially by `1mb` body limit; upgrading to `zod@4.x` breaks `drizzle-zod@0.8.3` and requires coordinated sprint).
-  - `bun audit` (including `devDependencies`): **32 total advisories** (1 critical, 22 high, 9 moderate), 31 of which live in build/mobile CLI `devDependencies` (`tar@6.2.1` via `@capacitor/cli`, `glob`, `minimatch`, `esbuild@0.18.20` via `drizzle-kit`, `postcss-selector-parser`). Not force-upgraded or suppressed.
+  - `bun audit --prod --audit-level=critical`: **0 critical vulnerabilities** (`exit 0`, 1 non-critical high `zod@3.25.76` `<4.6.6` `GHSA-mrhx-c7xc-m3w5`).
+  - `bun audit` (including `devDependencies`): **32 total advisories** (1 critical, 22 high, 9 moderate), 31 in build/mobile CLI `devDependencies` (`tar@6.2.1` via `@capacitor/cli`, `glob`, `minimatch`, `esbuild@0.18.20` via `drizzle-kit`, `postcss-selector-parser`). Not force-upgraded or suppressed.
 
 ### D.2 Exact Verification Ledger
 
 | Check | Result | Caveats |
 |---|---|---|
-| `npm run schema:check` | **PASSED (`exit 0`)** | Local schema & migration parity |
-| `npm run typecheck` & `lint_applet` | **PASSED (`exit 0`)** | All monorepo workspaces |
-| `npm run build` & `compile_applet` | **PASSED (`exit 0`)** | Client Vite + server esbuild (~2.48 MB client bundle warning pre-existing) |
-| `npm test` | **28 files PASSED (`213+` tests); 1 file SKIPPED (`4` tests)** | Runs against in-memory Vitest mock DB; `tests/integration/business-logic.test.ts` **SKIPPED** (no live `DATABASE_URL`) |
-| `npx tsx server/src/scripts/master-audit.ts` | **30/30 criteria PASSED** | Integer-paise tax splits, Rule 46 GST, TDS rates, HMAC replay, 0-paise ledger solvency |
-| `bun install --frozen-lockfile --dry-run` | **PASSED (`exit 0`)** | Local lockfile integrity |
+| `bun install --frozen-lockfile --dry-run` | **PASSED (`exit 0`)** | Local lockfile integrity after adding root `tsx` |
+| `PATH="./node_modules/.bin:/usr/bin:/bin" npm run schema:check` | **PASSED (`exit 0`)** | Verified without global `/usr/local/bin/tsx` |
+| `PATH="./node_modules/.bin:/usr/bin:/bin" npm run typecheck` & `lint_applet` | **PASSED (`exit 0`)** | All monorepo workspaces |
+| `PATH="./node_modules/.bin:/usr/bin:/bin" npm run build` & `compile_applet` | **PASSED (`exit 0`)** | Client Vite + server esbuild |
+| `PATH="./node_modules/.bin:/usr/bin:/bin" npm test` | **28 files PASSED (`214` tests); 1 file SKIPPED (`4` tests)** | Runs against in-memory Vitest mock DB; `tests/integration/business-logic.test.ts` **SKIPPED** (no live `DATABASE_URL`) |
+| `PATH="./node_modules/.bin:/usr/bin:/bin" npx --no-install tsx server/src/scripts/master-audit.ts` | **30/30 criteria PASSED** | Integer-paise tax splits, Rule 46 GST, TDS rates, HMAC replay, 0-paise ledger solvency |
 | `bun audit --prod --audit-level=critical` | **PASSED (`0` critical)** | `1` direct high `zod@3.25.76`; `31` dev/CLI advisories |
 | Rendered Browser / Chromium E2E | **UNVERIFIED** | Playwright / Chromium absent in container |
+| Remote GitHub Actions CI after fix | **UNKNOWN** | Local fixes not pushed to `main` |

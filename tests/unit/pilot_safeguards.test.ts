@@ -24,6 +24,8 @@ import {
 } from "../../drizzle/src/index.js";
 import {
   buildQuoteComparisonRows,
+  countUniqueVisibleSuppliers,
+  escapeCsvCell,
   generateQuoteComparisonCsv,
 } from "../../client/src/lib/auction-integrity.js";
 
@@ -1206,6 +1208,89 @@ describe("Pilot Safeguards & End-to-End Procurement Controls", () => {
     } finally {
       if (prevWebhookSecret === undefined) delete process.env.RAZORPAY_WEBHOOK_SECRET;
       else process.env.RAZORPAY_WEBHOOK_SECRET = prevWebhookSecret;
+      await stopTestServer(server);
+    }
+  });
+
+  it("disambiguates duplicate-provider quote revisions, protects sealed multiplicity, and sanitizes CSV formula injection", async () => {
+    const { server, baseUrl } = await startTestServer();
+    try {
+      const res = await fetch(`${baseUrl}/api/requirements/a0000000-0000-0000-0000-000000000004`);
+      expect(res.status).toBe(200);
+      const detail = await res.json();
+      expect(detail.maxBudget).toBe(4200000);
+      expect(detail.bids).toHaveLength(4);
+
+      const rows = buildQuoteComparisonRows({
+        bids: detail.bids,
+        maxBudget: detail.maxBudget,
+        isTwoEnvelope: detail.bidType === "two_envelope",
+        isOwner: false,
+      });
+
+      expect(rows).toHaveLength(4);
+      expect(countUniqueVisibleSuppliers(rows)).toBe(2);
+      expect(rows[0].rankLabel).toBe("L1");
+      expect(rows[0].bid.bidAmount).toBe(3580000);
+      expect(rows[0].isLatestFromProvider).toBe(true);
+      expect(rows[0].providerQuoteCount).toBe(2);
+      expect(rows[0].providerQuoteSequence).toBe(2);
+      expect(rows[0].savingsVsBudgetInr).toBe(620000);
+
+      expect(rows[1].rankLabel).toBe("L2");
+      expect(rows[1].bid.bidAmount).toBe(3720000);
+      expect(rows[1].isLatestFromProvider).toBe(true);
+      expect(rows[1].deltaVsL1Inr).toBe(140000);
+
+      // Earlier quotes from same suppliers remain distinguishable
+      expect(rows[2].isLatestFromProvider).toBe(false);
+      expect(rows[2].providerQuoteSequence).toBe(1);
+      expect(rows[3].isLatestFromProvider).toBe(false);
+      expect(rows[3].providerQuoteSequence).toBe(1);
+
+      const latestOnly = rows.filter((r) => r.isLatestFromProvider);
+      expect(latestOnly).toHaveLength(2);
+
+      // Sealed / masked identities must NOT reveal duplicate provider counts or amounts
+      const maskedRows = buildQuoteComparisonRows({
+        maxBudget: 100000,
+        bids: [
+          {
+            id: "m1",
+            providerId: "",
+            providerName: "Bidder A",
+            providerCity: null,
+            bidAmount: 0,
+            bidAmountSealed: true,
+            isIdentityMasked: true,
+            status: "active",
+            estimatedCompletion: "5 days",
+            createdAt: "2026-12-01T10:00:00Z",
+          },
+          {
+            id: "m2",
+            providerId: "",
+            providerName: "Bidder B",
+            providerCity: null,
+            bidAmount: 0,
+            bidAmountSealed: true,
+            isIdentityMasked: true,
+            status: "active",
+            estimatedCompletion: "6 days",
+            createdAt: "2026-12-01T11:00:00Z",
+          },
+        ],
+      });
+      expect(countUniqueVisibleSuppliers(maskedRows)).toBeNull();
+      expect(maskedRows.every((r) => r.providerQuoteCount === 1)).toBe(true);
+      const maskedCsv = generateQuoteComparisonCsv("=HYPERLINK(\"http://evil\",\"Sealed\")", 100000, maskedRows);
+      expect(maskedCsv).toContain("Requirement,\"'=HYPERLINK");
+      expect(maskedCsv).not.toContain(",100000,0,");
+      expect(maskedCsv).toContain(",Sealed,100000,");
+      expect(escapeCsvCell("=SUM(A1:A2)")).toBe("'=SUM(A1:A2)");
+      expect(escapeCsvCell("+1+1")).toBe("'+1+1");
+      expect(escapeCsvCell(-140000)).toBe("-140000");
+    } finally {
       await stopTestServer(server);
     }
   });

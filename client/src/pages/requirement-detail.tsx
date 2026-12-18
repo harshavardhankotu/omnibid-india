@@ -1185,17 +1185,17 @@ export default function RequirementDetail() {
                 </CardTitle>
               </div>
               <Badge variant="outline" className="text-[11px] font-semibold border-amber-500/40 text-amber-700 dark:text-amber-400">
-                Verified Partners
+                External Partner Links
               </Badge>
             </div>
             <p className="text-xs text-muted-foreground mt-1">
-              Pre-approved credit lines and direct mill raw materials for contractors bidding on this job.
+              Third-party financing and raw material supplier links for contractors (external terms and eligibility apply).
             </p>
           </CardHeader>
           <CardContent className="space-y-3 pt-0">
             {isLoadingOffers && affiliateOffers.length === 0 ? (
               <div className="py-4 text-center text-xs text-muted-foreground animate-pulse">
-                Matching verified institutional financing &amp; raw material partners...
+                Loading matched financing &amp; raw material partner links...
               </div>
             ) : affiliateOffers.length === 0 ? (
               <div className="py-4 text-center text-xs text-muted-foreground">
@@ -1217,7 +1217,7 @@ export default function RequirementDetail() {
                           variant="secondary"
                           className="text-[10px] px-1.5 py-0 h-4 bg-amber-500/15 text-amber-700 dark:text-amber-300 border-none font-medium whitespace-nowrap"
                         >
-                          {offer.badge_text || "Instant Approval"}
+                          {offer.badge_text || "Partner Link"}
                         </Badge>
                       </div>
                       <h4 className="text-xs font-semibold text-foreground line-clamp-2 mb-2 leading-snug">
