@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
-import { eq, and } from "drizzle-orm";
-import { db, negotiationsTable, requirementsTable, usersTable } from "@omnibid/db";
+import { eq, and, inArray } from "drizzle-orm";
+import { db, negotiationsTable, requirementsTable, usersTable, bidsTable, categoriesTable } from "@omnibid/db";
 import { requireAuth } from "../middlewares/auth";
 import { recordRequirementActivity } from "../services/activity-log.service.js";
 import { z } from "zod";
@@ -37,6 +37,31 @@ async function getOrCreateNegotiation(requirementId: string, buyerId: string, pr
   return created;
 }
 
+async function isNegotiationParticipant(requirementId: string, buyerId: string, providerId: string): Promise<boolean> {
+  const [existingNeg] = await db
+    .select({ id: negotiationsTable.id })
+    .from(negotiationsTable)
+    .where(
+      and(
+        eq(negotiationsTable.requirementId, requirementId),
+        eq(negotiationsTable.buyerId, buyerId),
+        eq(negotiationsTable.providerId, providerId)
+      )
+    );
+  if (existingNeg) return true;
+
+  const [existingBid] = await db
+    .select({ id: bidsTable.id })
+    .from(bidsTable)
+    .where(
+      and(
+        eq(bidsTable.requirementId, requirementId),
+        eq(bidsTable.providerId, providerId)
+      )
+    );
+  return Boolean(existingBid);
+}
+
 router.get("/requirements/:requirementId/negotiations", requireAuth, async (req, res): Promise<void> => {
   const requirementId = Array.isArray(req.params.requirementId)
     ? req.params.requirementId[0]
@@ -46,6 +71,11 @@ router.get("/requirements/:requirementId/negotiations", requireAuth, async (req,
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
   if (!requirement) { res.status(404).json({ error: "Requirement not found" }); return; }
 
+  if (requirement.auctionType === "sealed" && !requirement.sealedRevealed) {
+    res.status(409).json({ error: "Negotiations are locked until sealed bids are revealed." });
+    return;
+  }
+
   const userId = req.user!.userId;
   const isBuyer = requirement.buyerId === userId;
 
@@ -53,6 +83,16 @@ router.get("/requirements/:requirementId/negotiations", requireAuth, async (req,
   const provId = isBuyer ? (providerId ?? "") : userId;
 
   if (!provId) { res.status(400).json({ error: "providerId required" }); return; }
+
+  const allowed = await isNegotiationParticipant(requirementId, buyerId, provId);
+  if (!allowed) {
+    res.status(403).json({
+      error: isBuyer
+        ? "Cannot open negotiation with a vendor who has not bid on this requirement."
+        : "Forbidden: Only participating bidders on this requirement can enter negotiations.",
+    });
+    return;
+  }
 
   const neg = await getOrCreateNegotiation(requirementId, buyerId, provId);
 
@@ -80,6 +120,11 @@ router.post("/requirements/:requirementId/negotiations/message", requireAuth, as
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
   if (!requirement) { res.status(404).json({ error: "Requirement not found" }); return; }
 
+  if (requirement.auctionType === "sealed" && !requirement.sealedRevealed) {
+    res.status(409).json({ error: "Negotiations are locked until sealed bids are revealed." });
+    return;
+  }
+
   const userId = req.user!.userId;
   const isBuyer = requirement.buyerId === userId;
   const providerId = req.body.providerId as string | undefined;
@@ -88,6 +133,28 @@ router.post("/requirements/:requirementId/negotiations/message", requireAuth, as
   const provId = isBuyer ? (providerId ?? "") : userId;
 
   if (!provId) { res.status(400).json({ error: "providerId required" }); return; }
+
+  const allowed = await isNegotiationParticipant(requirementId, buyerId, provId);
+  if (!allowed) {
+    res.status(403).json({
+      error: isBuyer
+        ? "Cannot negotiate with a vendor who has not bid on this requirement."
+        : "Forbidden: Only participating bidders on this requirement can send negotiation messages.",
+    });
+    return;
+  }
+
+  if (parsed.data.isCounterOffer) {
+    const amt = Number(parsed.data.counterAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      res.status(400).json({ error: "Counter-offer amount must be greater than ₹0." });
+      return;
+    }
+    if (amt > Number(requirement.maxBudget)) {
+      res.status(400).json({ error: "Counter-offer amount cannot exceed requirement max budget." });
+      return;
+    }
+  }
 
   const neg = await getOrCreateNegotiation(requirementId, buyerId, provId);
   const currentMessages = Array.isArray(neg.messages) ? (neg.messages as unknown[]) : [];
@@ -172,6 +239,24 @@ router.post("/requirements/:requirementId/negotiations/respond", requireAuth, as
   if (!neg) { res.status(404).json({ error: "Negotiation not found" }); return; }
   if (neg.counterOfferStatus !== "pending") { res.status(400).json({ error: "No pending offer to respond to" }); return; }
 
+  const acceptedAmount = neg.counterOfferAmount ? Number(neg.counterOfferAmount) : 0;
+  if (parsed.data.action === "accept") {
+    if (!Number.isFinite(acceptedAmount) || acceptedAmount <= 0 || acceptedAmount > Number(requirement.maxBudget)) {
+      res.status(400).json({ error: "Counter-offer amount is outside valid budget bounds." });
+      return;
+    }
+    const [category] = await db
+      .select({ minBidFloor: categoriesTable.minBidFloor, name: categoriesTable.name })
+      .from(categoriesTable)
+      .where(eq(categoriesTable.id, requirement.categoryId));
+    if (category?.minBidFloor && acceptedAmount < Number(category.minBidFloor)) {
+      res.status(400).json({
+        error: `Accepted counter-offer ₹${acceptedAmount} is below the category floor of ₹${category.minBidFloor}.`,
+      });
+      return;
+    }
+  }
+
   const newStatus = parsed.data.action === "accept" ? "accepted" : "declined";
   const currentMessages = Array.isArray(neg.messages) ? (neg.messages as unknown[]) : [];
 
@@ -180,7 +265,7 @@ router.post("/requirements/:requirementId/negotiations/respond", requireAuth, as
     senderId: userId,
     senderRole: "provider",
     text: parsed.data.action === "accept"
-      ? `Counter-offer of ₹${Number(neg.counterOfferAmount).toLocaleString("en-IN")} accepted!`
+      ? `Counter-offer of ₹${acceptedAmount.toLocaleString("en-IN")} accepted!`
       : "Counter-offer declined.",
     isCounterOffer: false,
     counterAmount: null,
@@ -188,15 +273,37 @@ router.post("/requirements/:requirementId/negotiations/respond", requireAuth, as
     isSystem: true,
   };
 
-  const [updated] = await db
-    .update(negotiationsTable)
-    .set({
-      counterOfferStatus: newStatus,
-      messages: [...currentMessages, systemMessage],
-      lastActivityAt: new Date(),
-    })
-    .where(eq(negotiationsTable.id, neg.id))
-    .returning();
+  let updatedBidAmount: number | null = null;
+  const updated = await db.transaction(async (tx) => {
+    const [nextNeg] = await tx
+      .update(negotiationsTable)
+      .set({
+        counterOfferStatus: newStatus,
+        messages: [...currentMessages, systemMessage],
+        lastActivityAt: new Date(),
+      })
+      .where(eq(negotiationsTable.id, neg.id))
+      .returning();
+
+    if (parsed.data.action === "accept" && requirement.status === "open") {
+      const [updatedBid] = await tx
+        .update(bidsTable)
+        .set({ bidAmount: String(acceptedAmount) })
+        .where(
+          and(
+            eq(bidsTable.requirementId, requirementId),
+            eq(bidsTable.providerId, userId),
+            inArray(bidsTable.status, ["active", "envelope_a_approved", "accepted"])
+          )
+        )
+        .returning();
+      if (updatedBid) {
+        updatedBidAmount = Number(updatedBid.bidAmount);
+      }
+    }
+
+    return nextNeg;
+  });
 
   const [responderUser] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, userId));
   recordRequirementActivity({
@@ -216,6 +323,7 @@ router.post("/requirements/:requirementId/negotiations/respond", requireAuth, as
 
   res.json({
     ...updated,
+    updatedBidAmount,
     messages: [...currentMessages, systemMessage],
     lastActivityAt: updated.lastActivityAt.toISOString(),
     createdAt: updated.createdAt.toISOString(),

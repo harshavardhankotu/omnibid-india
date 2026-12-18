@@ -234,6 +234,11 @@ export default function TrackingPage() {
           <CardContent>
             {loadTracking ? (
               <div className="py-8 text-center text-muted-foreground text-sm">Loading tracking data...</div>
+            ) : tracking?.error ? (
+              <div className="py-8 text-center space-y-2">
+                <Shield className="h-8 w-8 mx-auto text-amber-500" />
+                <p className="text-sm text-muted-foreground">{tracking.error}</p>
+              </div>
             ) : !tracking?.providers?.length ? (
               <div className="py-8 text-center space-y-2">
                 <MapPin className="h-8 w-8 mx-auto text-muted-foreground" />
@@ -241,9 +246,10 @@ export default function TrackingPage() {
               </div>
             ) : (
               <div className="space-y-3">
-                {(tracking.providers as Array<{ userId: string; latitude: number; longitude: number; status: string; etaMinutes: number | null; speedKmh: number; isSharing: boolean; lastUpdated: string }>).map(p => {
+                {(tracking.providers as Array<{ userId: string; latitude: number | null; longitude: number | null; status: string; etaMinutes: number | null; speedKmh: number | null; isSharing: boolean; redacted?: boolean; lastUpdated: string }>).map(p => {
                   const sc = statusConfig[p.status] ?? statusConfig.en_route;
                   const Icon = sc.icon;
+                  const hasCoords = typeof p.latitude === "number" && typeof p.longitude === "number";
                   return (
                     <div key={p.userId} className="border rounded-xl p-4 space-y-3">
                       <div className="flex items-center justify-between">
@@ -254,12 +260,18 @@ export default function TrackingPage() {
                             <Icon className="h-3 w-3" />{sc.label}
                           </span>
                         </div>
-                        {p.isSharing && <Badge variant="outline" className="text-xs text-green-600 border-green-300">Sharing</Badge>}
+                        {p.isSharing ? (
+                          <Badge variant="outline" className="text-xs text-green-600 border-green-300">Sharing</Badge>
+                        ) : (
+                          <Badge variant="outline" className="text-xs text-muted-foreground">Sharing Paused</Badge>
+                        )}
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
                         <div>
                           <p className="text-xs text-muted-foreground">Coordinates</p>
-                          <p className="font-mono text-xs">{p.latitude.toFixed(4)}, {p.longitude.toFixed(4)}</p>
+                          <p className="font-mono text-xs">
+                            {hasCoords ? `${p.latitude!.toFixed(4)}, ${p.longitude!.toFixed(4)}` : "Redacted (inactive)"}
+                          </p>
                         </div>
                         {p.etaMinutes !== null && (
                           <div>
@@ -267,7 +279,7 @@ export default function TrackingPage() {
                             <p className="font-medium flex items-center gap-1"><Clock className="h-3 w-3" />{p.etaMinutes} min</p>
                           </div>
                         )}
-                        {p.speedKmh > 0 && (
+                        {p.speedKmh !== null && p.speedKmh > 0 && (
                           <div>
                             <p className="text-xs text-muted-foreground">Speed</p>
                             <p className="font-medium">{p.speedKmh} km/h</p>

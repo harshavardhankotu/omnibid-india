@@ -10,7 +10,7 @@ import { isAdminIdentity } from "../lib/security.js";
 const router: IRouter = Router();
 
 // POST /api/escrow/order
-router.post("/api/escrow/order", requireAuth, async (req, res) => {
+router.post("/escrow/order", requireAuth, async (req, res) => {
   try {
     const { requirementId, bidId } = req.body;
     if (!requirementId || !bidId) {
@@ -21,7 +21,7 @@ router.post("/api/escrow/order", requireAuth, async (req, res) => {
     if (!reqRecord) {
       return res.status(404).json({ error: "Requirement not found" });
     }
-    if (reqRecord.buyer_id !== req.user!.userId && !isAdminIdentity(req.user)) {
+    if (reqRecord.buyerId !== req.user!.userId && !isAdminIdentity(req.user)) {
       return res.status(403).json({ error: "Only the requirement buyer can create a payment order" });
     }
 
@@ -33,7 +33,7 @@ router.post("/api/escrow/order", requireAuth, async (req, res) => {
 });
 
 // POST /api/escrow/verify
-router.post("/api/escrow/verify", requireAuth, async (req, res) => {
+router.post("/escrow/verify", requireAuth, async (req, res) => {
   try {
     const { requirementId, bidId, razorpayOrderId, razorpayPaymentId, signature } = req.body;
     if (!requirementId || !bidId || !razorpayOrderId || !razorpayPaymentId || !signature) {
@@ -44,7 +44,7 @@ router.post("/api/escrow/verify", requireAuth, async (req, res) => {
     if (!reqRecord) {
       return res.status(404).json({ error: "Requirement not found" });
     }
-    if (reqRecord.buyer_id !== req.user!.userId && !isAdminIdentity(req.user)) {
+    if (reqRecord.buyerId !== req.user!.userId && !isAdminIdentity(req.user)) {
       return res.status(403).json({ error: "Only the requirement buyer can verify this payment" });
     }
 
@@ -63,7 +63,7 @@ router.post("/api/escrow/verify", requireAuth, async (req, res) => {
 });
 
 // POST /api/escrow/:escrowId/release
-router.post("/api/escrow/:escrowId/release", requireAuth, async (req, res) => {
+router.post("/escrow/:escrowId/release", requireAuth, async (req, res) => {
   try {
     const escrowId = Array.isArray(req.params.escrowId) ? req.params.escrowId[0] : req.params.escrowId;
     const rawMilestone = req.body?.milestoneIndex ?? 1;
@@ -77,7 +77,7 @@ router.post("/api/escrow/:escrowId/release", requireAuth, async (req, res) => {
       return res.status(404).json({ error: "Payment record not found" });
     }
     const [reqRecord] = await db.select().from(requirements).where(eq(requirements.id, escrow.requirement_id)).limit(1);
-    if (!reqRecord || (reqRecord.buyer_id !== req.user!.userId && !isAdminIdentity(req.user))) {
+    if (!reqRecord || (reqRecord.buyerId !== req.user!.userId && !isAdminIdentity(req.user))) {
       return res.status(403).json({ error: "Only the requirement buyer or admin can authorize milestone release" });
     }
 
@@ -92,7 +92,7 @@ router.post("/api/escrow/:escrowId/release", requireAuth, async (req, res) => {
 });
 
 // GET /api/escrow/:escrowId/invoice
-router.get("/api/escrow/:escrowId/invoice", requireAuth, async (req, res) => {
+router.get("/escrow/:escrowId/invoice", requireAuth, async (req, res) => {
   try {
     const escrowId = Array.isArray(req.params.escrowId) ? req.params.escrowId[0] : req.params.escrowId;
     const [escrow] = await db.select().from(escrow_payments).where(eq(escrow_payments.id, escrowId)).limit(1);
@@ -108,18 +108,23 @@ router.get("/api/escrow/:escrowId/invoice", requireAuth, async (req, res) => {
 
     const callerId = req.user!.userId;
     const isParticipant =
-      callerId === reqRecord.buyer_id ||
-      callerId === bidRecord.provider_id ||
+      callerId === reqRecord.buyerId ||
+      callerId === bidRecord.providerId ||
       isAdminIdentity(req.user);
 
     if (!isParticipant) {
       return res.status(403).json({ error: "Forbidden" });
     }
 
-    const [buyer] = await db.select().from(users).where(eq(users.id, reqRecord.buyer_id)).limit(1);
-    const [provider] = await db.select().from(users).where(eq(users.id, bidRecord.provider_id)).limit(1);
+    const [buyer] = await db.select().from(users).where(eq(users.id, reqRecord.buyerId)).limit(1);
+    const [provider] = await db.select().from(users).where(eq(users.id, bidRecord.providerId)).limit(1);
 
-    const isInterState = Boolean(buyer?.city && provider?.city && buyer.city !== provider.city);
+    const buyerState = buyer?.stateCode || (buyer?.gstin || buyer?.gstNumber || "").slice(0, 2);
+    const providerState = provider?.stateCode || (provider?.gstin || provider?.gstNumber || "").slice(0, 2);
+    const isInterState =
+      buyerState && providerState
+        ? buyerState !== providerState
+        : Boolean(buyer?.state && provider?.state && buyer.state !== provider.state);
 
     InvoiceService.generateGSTInvoice(
       {
@@ -130,19 +135,21 @@ router.get("/api/escrow/:escrowId/invoice", requireAuth, async (req, res) => {
         buyer: {
           name: buyer?.name || "Buyer",
           city: buyer?.city || "Not specified",
-          state: "Not specified",
-          pan: buyer?.pan_number || "Not provided",
-          gstin: "Not provided",
+          state: buyer?.state || "Not specified",
+          stateCode: buyerState || undefined,
+          pan: buyer?.panNumber || "Not provided",
+          gstin: buyer?.gstin || buyer?.gstNumber || "Not provided",
         },
         provider: {
           name: provider?.name || "Provider",
           city: provider?.city || "Not specified",
-          state: "Not specified",
-          pan: provider?.pan_number || "Not provided",
-          gstin: "Not provided",
+          state: provider?.state || "Not specified",
+          stateCode: providerState || undefined,
+          pan: provider?.panNumber || "Not provided",
+          gstin: provider?.gstin || provider?.gstNumber || "Not provided",
         },
         requirementTitle: reqRecord.title,
-        baseAmount: parseFloat(bidRecord.bid_amount),
+        baseAmount: parseFloat(bidRecord.bidAmount),
         tdsDeducted: parseFloat(escrow.tds_amount),
       },
       res

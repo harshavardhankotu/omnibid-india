@@ -10,7 +10,7 @@ import {
 } from "../db/schema.js";
 import { replenishTendersIfNeeded, getActiveTendersCount } from "../services/autonomous-engine.js";
 import { harvestRealIndianTenders } from "../services/real-tender-scraper.js";
-import { requireAuth, requireAdmin } from "../middlewares/auth";
+import { requireAuth, requireAdmin, requireAdminOrCronSecret } from "../middlewares/auth";
 import { isSafeHttpUrl } from "../lib/security.js";
 
 const router: IRouter = Router();
@@ -272,62 +272,7 @@ export interface MemoryClickRecord {
   clicked_at: Date;
 }
 
-const memAffiliateClicks: MemoryClickRecord[] = [
-  {
-    id: "c0000000-0000-0000-0000-000000000001",
-    offer_id: "00000000-0000-0000-0000-000000000001",
-    requirement_id: null,
-    source_channel: "web_auction",
-    visitor_ip_hash: crypto.createHash("sha256").update("203.0.113.195").digest("hex"),
-    utm_campaign: "omnibid_it_escrow",
-    clicked_at: new Date(Date.now() - 3600000 * 24),
-  },
-  {
-    id: "c0000000-0000-0000-0000-000000000002",
-    offer_id: "00000000-0000-0000-0000-000000000002",
-    requirement_id: null,
-    source_channel: "whatsapp_broadcast",
-    visitor_ip_hash: crypto.createHash("sha256").update("198.51.100.44").digest("hex"),
-    utm_campaign: "omnibid_construction_steel",
-    clicked_at: new Date(Date.now() - 3600000 * 18),
-  },
-  {
-    id: "c0000000-0000-0000-0000-000000000003",
-    offer_id: "00000000-0000-0000-0000-000000000005",
-    requirement_id: null,
-    source_channel: "telegram_auto",
-    visitor_ip_hash: crypto.createHash("sha256").update("192.0.2.78").digest("hex"),
-    utm_campaign: "omnibid_pro_vendor_blast",
-    clicked_at: new Date(Date.now() - 3600000 * 12),
-  },
-  {
-    id: "c0000000-0000-0000-0000-000000000004",
-    offer_id: "00000000-0000-0000-0000-000000000001",
-    requirement_id: null,
-    source_channel: "whatsapp_broadcast",
-    visitor_ip_hash: crypto.createHash("sha256").update("198.51.100.45").digest("hex"),
-    utm_campaign: "contextual",
-    clicked_at: new Date(Date.now() - 3600000 * 6),
-  },
-  {
-    id: "c0000000-0000-0000-0000-000000000005",
-    offer_id: "00000000-0000-0000-0000-000000000004",
-    requirement_id: null,
-    source_channel: "web_auction",
-    visitor_ip_hash: crypto.createHash("sha256").update("203.0.113.196").digest("hex"),
-    utm_campaign: "contextual",
-    clicked_at: new Date(Date.now() - 3600000 * 3),
-  },
-  {
-    id: "c0000000-0000-0000-0000-000000000006",
-    offer_id: "00000000-0000-0000-0000-000000000002",
-    requirement_id: null,
-    source_channel: "web_auction",
-    visitor_ip_hash: crypto.createHash("sha256").update("203.0.113.197").digest("hex"),
-    utm_campaign: "contextual",
-    clicked_at: new Date(Date.now() - 3600000),
-  },
-];
+const memAffiliateClicks: MemoryClickRecord[] = [];
 
 /**
  * Helper to fetch all active offers (DB with fallback to SEEDED_AFFILIATE_OFFERS)
@@ -659,11 +604,11 @@ export async function handleGetAffiliateStats(req: Request, res: Response): Prom
       }
     }
 
-    // Seeded baseline for platform transactions if DB fresh or empty
-    const baselineEscrowGmv = totalEscrowGmvPaise > 0 ? totalEscrowGmvPaise / 100 : 850000;
-    const baselinePlatformTakeRate = platformTakeRatePaise > 0 ? platformTakeRatePaise / 100 : 17000; // 2%
-    const baselineLeadUnlock = leadUnlockRevenuePaise > 0 ? leadUnlockRevenuePaise / 100 : 2970; // 30 unlocks @ ₹99
-    const baselineProMrr = proSubscriptionRevenuePaise > 0 ? proSubscriptionRevenuePaise / 100 : 14985; // 15 pros @ ₹999
+    // Use authoritative DB figures (zero when no settled transactions exist)
+    const baselineEscrowGmv = totalEscrowGmvPaise / 100;
+    const baselinePlatformTakeRate = platformTakeRatePaise / 100;
+    const baselineLeadUnlock = leadUnlockRevenuePaise / 100;
+    const baselineProMrr = proSubscriptionRevenuePaise / 100;
 
     const totalEstimatedRevenueInr =
       affiliateRevenueInr + baselinePlatformTakeRate + baselineLeadUnlock + baselineProMrr;
@@ -686,7 +631,7 @@ export async function handleGetAffiliateStats(req: Request, res: Response): Prom
 
     topOffers.sort((a, b) => b.clicks - a.clicks || b.estimatedRevenue - a.estimatedRevenue);
 
-    // Recent Transactions Table data
+    // Recent Transactions Table data (real records only)
     const recentTransactions = dbTxns.slice(0, 10).map((t) => ({
       id: t.id,
       orderId: t.razorpay_order_id || `order_${t.id.slice(0, 8)}`,
@@ -697,49 +642,7 @@ export async function handleGetAffiliateStats(req: Request, res: Response): Prom
       createdAt: t.created_at,
     }));
 
-    if (recentTransactions.length === 0) {
-      // Seeded sample transactions for demo/preview
-      recentTransactions.push(
-        {
-          id: "tx-demo-001",
-          orderId: "order_escrow_98231",
-          type: "escrow_deposit",
-          grossAmount: 350000,
-          platformFee: 7000,
-          status: "paid",
-          createdAt: new Date(Date.now() - 3600000 * 4).toISOString(),
-        },
-        {
-          id: "tx-demo-002",
-          orderId: "order_pro_77182",
-          type: "pro_subscription",
-          grossAmount: 999,
-          platformFee: 999,
-          status: "paid",
-          createdAt: new Date(Date.now() - 3600000 * 12).toISOString(),
-        },
-        {
-          id: "tx-demo-003",
-          orderId: "order_lead_44190",
-          type: "lead_unlock",
-          grossAmount: 99,
-          platformFee: 99,
-          status: "paid",
-          createdAt: new Date(Date.now() - 3600000 * 18).toISOString(),
-        },
-        {
-          id: "tx-demo-004",
-          orderId: "order_escrow_11894",
-          type: "escrow_deposit",
-          grossAmount: 500000,
-          platformFee: 10000,
-          status: "paid",
-          createdAt: new Date(Date.now() - 3600000 * 28).toISOString(),
-        }
-      );
-    }
-
-    // Affiliate Campaign Performance Table
+    // Affiliate Campaign Performance Table (based strictly on observed clicks)
     const campaignPerformance = [
       {
         partner: "Lendingkart Finance",
@@ -765,21 +668,26 @@ export async function handleGetAffiliateStats(req: Request, res: Response): Prom
         estimatedRevenue: clicksByChannel.telegram_auto * 450,
         rate: "₹450 CPA",
       },
-      {
-        partner: "Shriram Finance",
-        offerTitle: "Commercial Equipment & Tipper Loan",
-        channel: "Web Auction Contextual",
-        clicks: Math.max(1, Math.floor(clicksByChannel.web_auction / 2)),
-        estimatedRevenue: Math.max(1, Math.floor(clicksByChannel.web_auction / 2)) * 2500,
-        rate: "₹2,500 CPA",
-      },
     ];
+
+    const monthlyMap = new Map<string, { month: string; escrow: number; leadUnlocks: number; proSubscriptions: number; affiliateCommissions: number }>();
+    for (const t of dbTxns) {
+      if (t.status !== "paid" && t.status !== "settled") continue;
+      const dt = new Date(t.created_at || Date.now());
+      const key = dt.toLocaleString("en-US", { month: "short", year: "2-digit" });
+      const row = monthlyMap.get(key) ?? { month: key, escrow: 0, leadUnlocks: 0, proSubscriptions: 0, affiliateCommissions: 0 };
+      if (t.type === "escrow_deposit") row.escrow += Number(t.platform_fee_paise || 0) / 100;
+      else if (t.type === "lead_unlock") row.leadUnlocks += Number(t.gross_amount_paise || 0) / 100;
+      else if (t.type === "pro_subscription") row.proSubscriptions += Number(t.gross_amount_paise || 0) / 100;
+      monthlyMap.set(key, row);
+    }
 
     const epc = totalClicks > 0 ? affiliateRevenueInr / totalClicks : 0;
 
     const activeTendersCount = await getActiveTendersCount();
 
     res.status(200).json({
+      isSampleData: false,
       totalOffers: allOffers.length,
       activeOffers: allOffers.filter((o) => o.active).length,
       activeTendersCount,
@@ -803,13 +711,7 @@ export async function handleGetAffiliateStats(req: Request, res: Response): Prom
         { name: "Pro Contractor MRR", amount: baselineProMrr },
         { name: "Lead Unlocks (₹99)", amount: baselineLeadUnlock },
       ],
-      monthlyTrends: [
-        { month: "May", escrow: 8000, leadUnlocks: 990, proSubscriptions: 4995, affiliateCommissions: 2400 },
-        { month: "Jun", escrow: 11000, leadUnlocks: 1584, proSubscriptions: 7992, affiliateCommissions: 3800 },
-        { month: "Jul", escrow: 13500, leadUnlocks: 2178, proSubscriptions: 10989, affiliateCommissions: 4500 },
-        { month: "Aug", escrow: 15200, leadUnlocks: 2574, proSubscriptions: 12987, affiliateCommissions: 5600 },
-        { month: "Sep", escrow: 17000, leadUnlocks: 2970, proSubscriptions: 14985, affiliateCommissions: affiliateRevenueInr || 6800 },
-      ],
+      monthlyTrends: Array.from(monthlyMap.values()),
       recentTransactions,
       campaignPerformance,
     });
@@ -935,7 +837,7 @@ export async function handleAutonomousCycle(req: Request, res: Response): Promis
           `*🔥 FLASH COMMERCIAL OPPORTUNITY: ${offer.partner_name.toUpperCase()}*\n\n` +
           `*${offer.title}*\n` +
           `• Advantage: *${offer.badge_text || "Preferred Pricing"}*\n` +
-          `• 100% Escrow & Verification via OmniBid India\n\n` +
+          `• Structured Milestone Tracking & GST/KYC Review via OmniBid India\n\n` +
           `👉 Check Terms & Claim:\n` +
           `${waTrackingUrl}`,
         telegramCopy:
@@ -987,7 +889,7 @@ router.get("/affiliate/r/:offerId", handleAffiliateRedirect);
 router.get("/stats", requireAuth, requireAdmin, handleGetAffiliateStats);
 router.get("/affiliate/stats", requireAuth, requireAdmin, handleGetAffiliateStats);
 
-router.post("/autonomous-cycle", requireAuth, requireAdmin, handleAutonomousCycle);
-router.post("/affiliate/autonomous-cycle", requireAuth, requireAdmin, handleAutonomousCycle);
+router.post("/autonomous-cycle", requireAdminOrCronSecret, handleAutonomousCycle);
+router.post("/affiliate/autonomous-cycle", requireAdminOrCronSecret, handleAutonomousCycle);
 
 export default router;

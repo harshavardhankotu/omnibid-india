@@ -56,6 +56,7 @@ export async function dispatchLowerBidAlertsForRequirement(params: {
   bidderId: string;
   previousL1Amount: number | null;
   existingBids: ExistingBidSnapshot[];
+  isSealed?: boolean;
 }): Promise<{ notifiedUserIds: string[] }> {
   const {
     requirementId,
@@ -65,7 +66,12 @@ export async function dispatchLowerBidAlertsForRequirement(params: {
     bidderId,
     previousL1Amount,
     existingBids,
+    isSealed = false,
   } = params;
+
+  if (isSealed) {
+    return { notifiedUserIds: [] };
+  }
 
   if (!Number.isFinite(newBidAmount) || newBidAmount <= 0) {
     return { notifiedUserIds: [] };

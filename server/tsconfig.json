@@ -2,12 +2,12 @@
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
     "outDir": "dist",
-    "rootDir": "src",
+    "rootDir": "..",
     "types": ["node", "pdfkit"],
     "noImplicitAny": false,
     "strictNullChecks": false
   },
-  "include": ["src"],
+  "include": ["src", "../shared/gstin-tds.ts"],
   "references": [
     { "path": "../drizzle" },
     { "path": "../shared/api-zod" }

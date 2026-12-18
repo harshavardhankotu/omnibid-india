@@ -4,32 +4,29 @@ import { db, paymentsTable, workProofsTable, requirementsTable, bidsTable, users
 import { requireAuth } from "../middlewares/auth";
 import { z } from "zod";
 import { recalculateOmniScore } from "../lib/credit";
-import Razorpay from "razorpay";
 import {
   isAdminIdentity,
-  isConfiguredSecret,
   isSafeHttpUrl,
   verifyHmacSha256TimingSafe,
 } from "../lib/security.js";
 import {
+  claimAndExecuteDurableMilestonePayout,
   computeMilestonePayoutPaise,
+  getConfiguredRazorpay,
   hasActiveDisputeFreeze,
   syncUnifiedEscrowStatus,
 } from "../services/escrow.service.js";
+import { calculateUnifiedTaxAndEscrow } from "../lib/gstin-tds.js";
+import { LedgerService } from "../services/ledger.service.js";
 
 const router: IRouter = Router();
 
-function getRazorpayClient(): { client: Razorpay; keyId: string; keySecret: string } | null {
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET;
-  if (!isConfiguredSecret(keyId) || !isConfiguredSecret(keySecret)) {
+function getRazorpayClient() {
+  try {
+    return getConfiguredRazorpay();
+  } catch {
     return null;
   }
-  return {
-    client: new Razorpay({ key_id: keyId, key_secret: keySecret }),
-    keyId,
-    keySecret,
-  };
 }
 
 const CreatePaymentBody = z.object({
@@ -52,19 +49,30 @@ const ApproveMilestoneBody = z.object({
   buyerNote: z.string().max(2000).optional(),
 });
 
-function calcFees(totalAmount: number) {
-  const totalPaise = Math.round(totalAmount * 100);
-  const platformFeePercent = 2.0;
-  const platformFeePaise = Math.round((totalPaise * 200) / 10000);
-  const tdsPaise = totalPaise > 3000000 ? Math.round((totalPaise * 200) / 10000) : 0;
-  // Buyer pays bid + 2% platform fee; contractor receives bid minus statutory TDS (no double deduction of platform fee)
-  const netToProviderPaise = Math.max(0, totalPaise - tdsPaise);
+function calcFees(params: {
+  totalAmount: number;
+  sector?: string | null;
+  entityType?: string | null;
+  providerGstinOrPan?: string | null;
+  buyerStateCode?: string | null;
+  providerStateCode?: string | null;
+}) {
+  const calc = calculateUnifiedTaxAndEscrow({
+    bidAmountInr: params.totalAmount,
+    sector: params.sector || "Construction",
+    vendorEntityType: params.entityType || "company",
+    providerGstinOrPan: params.providerGstinOrPan || null,
+    buyerStateCode: params.buyerStateCode || null,
+    providerStateCode: params.providerStateCode || null,
+    includePlatformGstInBuyerPayable: false,
+  });
   return {
-    platformFeePercent,
-    platformFeeAmount: platformFeePaise / 100,
-    tdsAmount: tdsPaise / 100,
-    netToProvider: netToProviderPaise / 100,
-    totalPayablePaise: totalPaise + platformFeePaise,
+    platformFeePercent: calc.platformFeeBps / 100,
+    platformFeeAmount: calc.platformFeePaise / 100,
+    tdsAmount: calc.tds.tdsPaise / 100,
+    netToProvider: calc.netProviderPayoutPaise / 100,
+    totalPayablePaise: calc.buyerOrderAmountWithoutFeeGstPaise,
+    calc,
   };
 }
 
@@ -287,8 +295,17 @@ router.post("/requirements/:requirementId/payment", requireAuth, async (req, res
     return;
   }
 
+  const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
+  const [provider] = await db.select().from(usersTable).where(eq(usersTable.id, bid.providerId));
   const totalAmount = Number(bid.bidAmount);
-  const { platformFeePercent, platformFeeAmount, tdsAmount, netToProvider, totalPayablePaise } = calcFees(totalAmount);
+  const { platformFeePercent, platformFeeAmount, tdsAmount, netToProvider, totalPayablePaise } = calcFees({
+    totalAmount,
+    sector: requirement.sector,
+    entityType: provider?.entityType,
+    providerGstinOrPan: provider?.gstin || provider?.gstNumber || provider?.panNumber,
+    buyerStateCode: buyer?.stateCode,
+    providerStateCode: provider?.stateCode,
+  });
   const mobPct = parsed.data.mobilizationAdvancePct ?? 0;
   const totalMilestones = parsed.data.totalMilestones ?? 1;
 
@@ -423,7 +440,7 @@ router.post("/requirements/:requirementId/payment/verify-signature", requireAuth
   );
   let gatewayPayment: any;
   try {
-    gatewayPayment = await rzp.client.payments.fetch(razorpay_payment_id);
+    gatewayPayment = await rzp.client.payments.fetch?.(razorpay_payment_id);
   } catch {
     res.status(502).json({ error: "Unable to confirm payment capture status with Razorpay." });
     return;
@@ -463,6 +480,16 @@ router.post("/requirements/:requirementId/payment/verify-signature", requireAuth
     escrowStatus: "held",
     paymentRef: razorpay_payment_id,
     requirementStatus: "in_progress",
+  });
+
+  await LedgerService.recordEscrowHoldJournal({
+    journalId: `hold:payment:${payment.id}`,
+    requirementId: payment.requirementId,
+    paymentId: payment.id,
+    bidAmountPaise: Math.round(Number(payment.totalAmount) * 100),
+    platformFeePaise: Math.round(Number(payment.platformFeeAmount) * 100),
+    tdsWithheldPaise: Math.round(Number(payment.tdsAmount) * 100),
+    metadata: { razorpayOrderId: razorpay_order_id, razorpayPaymentId: razorpay_payment_id },
   });
 
   res.json({
@@ -520,105 +547,72 @@ router.post("/requirements/:requirementId/payment/release", requireAuth, async (
     return;
   }
 
-  const [claimedPayment] = await db
-    .update(paymentsTable)
-    .set({ escrowStatus: "in_progress", updatedAt: new Date() })
-    .where(and(
-      eq(paymentsTable.id, payment.id),
-      eq(paymentsTable.escrowStatus, "held"),
-      eq(paymentsTable.milestonesCompleted, 0)
-    ))
-    .returning();
-  if (!claimedPayment) {
-    res.status(409).json({ error: "A payout has already started or the payment state has changed." });
+  if (!payment.upiTransactionId) {
+    res.status(409).json({ error: "Payment record is missing a captured Razorpay payment reference." });
     return;
   }
 
-  // 6. Trigger Razorpay Route transfer (fail closed on any gateway error)
+  // 6. Execute durably idempotent payout via milestone_payouts (milestoneNumber=0 for full single release)
   const amountInPaise = Math.round(Number(payment.netToProvider) * 100);
   let transferId: string;
 
   try {
-    const transfer = await rzp.client.payments.transfer(payment.upiTransactionId!, {
-      transfers: [
-        {
-          account: linkedAccountId,
-          amount: amountInPaise,
-          currency: "INR",
-          notes: {
-            requirementId,
-            paymentId: payment.id,
-            releasedBy: req.user!.userId,
-          },
-          linked_account_notes: ["requirementId"],
-          on_hold: 0,
-        },
-      ],
-    } as any);
-
-    const transferItem = (transfer as any).items?.[0] ?? (transfer as any);
-    if (!transferItem?.id) {
-      res.status(502).json({ error: "Payment gateway did not return a confirmed transfer reference." });
-      return;
-    }
-    transferId = transferItem.id;
-  } catch {
-    console.error(`[CRITICAL] Razorpay transfer outcome is unknown for payment ${payment.id}; payout remains locked for reconciliation.`);
-    res.status(502).json({
-      error: "Razorpay transfer could not be confirmed. Payout is locked for reconciliation; contact support before retrying.",
+    const payoutResult = await claimAndExecuteDurableMilestonePayout({
+      client: rzp.client,
+      paymentId: payment.id,
+      requirementId,
+      bidId: payment.bidId,
+      milestoneNumber: 0,
+      amountPaise: amountInPaise,
+      authorizedNetTotalPaise: amountInPaise,
+      razorpayPaymentId: payment.upiTransactionId,
+      linkedAccountId,
+      extraNotes: { releasedBy: req.user!.userId },
+    });
+    transferId = payoutResult.transferId;
+  } catch (err: any) {
+    const code = Number(err?.statusCode || 502);
+    res.status(code).json({
+      error:
+        err?.message ||
+        "Razorpay transfer could not be confirmed. Payout is locked for reconciliation before retry.",
     });
     return;
   }
 
-  try {
-    const [updatedPayment] = await db.transaction(async (tx) => {
-      const [pmt] = await tx
-        .update(paymentsTable)
-        .set({
-          escrowStatus: "released",
-          milestonesCompleted: payment.totalMilestones,
-          updatedAt: new Date(),
-        })
-        .where(and(
-          eq(paymentsTable.id, payment.id),
-          eq(paymentsTable.requirementId, requirementId),
-          eq(paymentsTable.escrowStatus, "in_progress"),
-          eq(paymentsTable.milestonesCompleted, 0)
-        ))
-        .returning();
-      if (!pmt) {
-        throw new Error("Payment state changed after the Razorpay transfer; manual reconciliation is required.");
-      }
+  const [updatedPayment] = await db.transaction(async (tx) => {
+    const [pmt] = await tx
+      .update(paymentsTable)
+      .set({
+        escrowStatus: "released",
+        milestonesCompleted: payment.totalMilestones,
+        updatedAt: new Date(),
+      })
+      .where(eq(paymentsTable.id, payment.id))
+      .returning();
 
-      await tx
-        .update(requirementsTable)
-        .set({ status: "completed" })
-        .where(eq(requirementsTable.id, requirementId));
+    await tx
+      .update(requirementsTable)
+      .set({ status: "completed" })
+      .where(eq(requirementsTable.id, requirementId));
 
-      return [pmt];
-    });
+    return [pmt];
+  });
 
-    await syncUnifiedEscrowStatus({
-      requirementId,
-      escrowStatus: "released",
-      milestonesCompleted: payment.totalMilestones,
-      requirementStatus: "completed",
-    });
+  await syncUnifiedEscrowStatus({
+    requirementId,
+    escrowStatus: "released",
+    milestonesCompleted: payment.totalMilestones,
+    requirementStatus: "completed",
+  });
 
-    recalculateOmniScore(payment.providerId).catch(() => {/* non-critical */});
+  recalculateOmniScore(payment.providerId).catch(() => {/* non-critical */});
 
-    res.json({
-      success: true,
-      transferId,
-      payment: formatPayment(updatedPayment),
-    });
-  } catch (dbErr) {
-    console.error(`[CRITICAL] Razorpay transfer ${transferId} succeeded but DB update failed for payment ${payment.id}. Manual reconciliation required.`, dbErr);
-    res.status(500).json({
-      error: "Transfer succeeded but database update failed. Please contact support with your transfer reference.",
-      transferId,
-    });
-  }
+  res.json({
+    success: true,
+    transferId,
+    payment: formatPayment(updatedPayment),
+  });
 });
 
 router.post("/requirements/:requirementId/payment/submit-proof", requireAuth, async (req, res): Promise<void> => {
@@ -692,8 +686,8 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
     res.status(409).json({ error: `Cannot approve milestone: payment status is currently '${payment.escrowStatus}'` });
     return;
   }
-  if (payment.escrowStatus === "in_progress" && payment.milestonesCompleted === 0) {
-    res.status(409).json({ error: "A payment release is already in progress." });
+  if (payment.milestonesCompleted >= payment.totalMilestones) {
+    res.status(409).json({ error: "All milestones on this escrow have already been completed." });
     return;
   }
 
@@ -743,6 +737,11 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
       return;
     }
 
+    if (!payment.upiTransactionId) {
+      res.status(409).json({ error: "Payment record is missing a captured Razorpay payment reference." });
+      return;
+    }
+
     const netTotalPaise = Math.round(Number(payment.netToProvider) * 100);
     const amountInPaise = computeMilestonePayoutPaise(
       netTotalPaise,
@@ -751,38 +750,31 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
     );
 
     try {
-      const transfer = await rzp.client.payments.transfer(payment.upiTransactionId!, {
-        transfers: [
-          {
-            account: provider.razorpayLinkedAccountId,
-            amount: amountInPaise,
-            currency: "INR",
-            notes: {
-              requirementId,
-              paymentId: payment.id,
-              milestoneNumber: proof.milestoneNumber,
-              approvedBy: req.user!.userId,
-            },
-            linked_account_notes: ["requirementId"],
-            on_hold: 0,
-          },
-        ],
-      } as any);
-
-      const transferItem = (transfer as any).items?.[0] ?? (transfer as any);
-      if (!transferItem?.id) {
-        res.status(502).json({ error: "Payment gateway did not return a confirmed transfer reference." });
-        return;
-      }
-      transferId = transferItem.id;
-    } catch {
-      res.status(502).json({
-        error: "Razorpay Route transfer failed. Milestone approval has not been committed.",
+      const payoutResult = await claimAndExecuteDurableMilestonePayout({
+        client: rzp.client,
+        paymentId: payment.id,
+        requirementId,
+        bidId: payment.bidId,
+        milestoneNumber: proof.milestoneNumber,
+        amountPaise: amountInPaise,
+        authorizedNetTotalPaise: netTotalPaise,
+        razorpayPaymentId: payment.upiTransactionId,
+        linkedAccountId: provider.razorpayLinkedAccountId,
+        extraNotes: { approvedBy: req.user!.userId },
+      });
+      transferId = payoutResult.transferId;
+    } catch (err: any) {
+      const code = Number(err?.statusCode || 502);
+      res.status(code).json({
+        error:
+          err?.message ||
+          "Razorpay Route transfer failed or requires reconciliation. Milestone approval has not been committed.",
       });
       return;
     }
   }
 
+  let txCompletedCount = payment.milestonesCompleted;
   const [updatedProof] = await db.transaction(async (tx) => {
     const [updatedWp] = await tx.update(workProofsTable)
       .set({
@@ -794,12 +786,16 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
       .returning();
 
     if (parsed.data.approved) {
-      const newCompleted = payment.milestonesCompleted + 1;
-      const allDone = newCompleted >= payment.totalMilestones;
+      const approvedProofs = await tx
+        .select({ id: workProofsTable.id })
+        .from(workProofsTable)
+        .where(and(eq(workProofsTable.paymentId, payment.id), eq(workProofsTable.buyerApproved, true)));
+      txCompletedCount = Math.min(payment.totalMilestones, approvedProofs.length);
+      const allDone = txCompletedCount >= payment.totalMilestones;
 
       await tx.update(paymentsTable)
         .set({
-          milestonesCompleted: newCompleted,
+          milestonesCompleted: txCompletedCount,
           escrowStatus: allDone ? "released" : "in_progress",
           updatedAt: new Date(),
         })
@@ -816,12 +812,11 @@ router.post("/requirements/:requirementId/payment/approve-milestone", requireAut
   });
 
   if (parsed.data.approved) {
-    const newCompleted = payment.milestonesCompleted + 1;
-    const allDone = newCompleted >= payment.totalMilestones;
+    const allDone = txCompletedCount >= payment.totalMilestones;
     await syncUnifiedEscrowStatus({
       requirementId,
       escrowStatus: allDone ? "released" : "in_progress",
-      milestonesCompleted: newCompleted,
+      milestonesCompleted: txCompletedCount,
       requirementStatus: allDone ? "completed" : "in_progress",
     });
     if (allDone) {
@@ -886,10 +881,13 @@ router.get("/requirements/:requirementId/payment/invoice", requireAuth, async (r
     invoiceDate,
     buyerName: buyer.name,
     buyerEmail: buyer.email,
-    buyerGst: buyer.gstNumber,
+    buyerGst: buyer.gstin || buyer.gstNumber,
+    buyerStateCode: buyer.stateCode,
     contractorName: provider.name,
     contractorEmail: provider.email,
-    contractorGst: provider.gstNumber,
+    contractorGst: provider.gstin || provider.gstNumber,
+    contractorStateCode: provider.stateCode,
+    sector: requirement.sector,
     razorpayLinkedAccountId: provider.razorpayLinkedAccountId,
     requirementTitle: requirement.title,
     requirementId,

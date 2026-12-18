@@ -6,6 +6,7 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import router from "./routes";
 import seoRouter from "./routes/seo.js";
+import { handleHealthCheck } from "./routes/health.js";
 import { logger } from "./lib/logger";
 import { httpCompression } from "./middlewares/compression.js";
 import { isAllowedCorsOrigin } from "./lib/security.js";
@@ -93,10 +94,8 @@ app.use(
 );
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
-// 0. High-availability Health checks for Render, keep-alive crons, and cloud balancers
-app.get(["/healthz", "/health"], (_req, res) => {
-  res.status(200).json({ status: "ok", timestamp: new Date().toISOString() });
-});
+// 0. Live readiness checks (fail closed with HTTP 503 when database/dependencies are unavailable)
+app.get(["/healthz", "/health"], handleHealthCheck);
 
 // 1. Mount /sitemap.xml and /robots.txt before router or static assets
 app.use(seoRouter);
@@ -171,6 +170,9 @@ app.use((err: any, req: express.Request, res: express.Response, _next: express.N
   logger.error({ err, path: req.path }, "Unhandled request error");
   if (req.path.startsWith("/api")) {
     const msg = String(err?.message || "");
+    if (err?.code === "DATABASE_UNAVAILABLE" || err?.statusCode === 503) {
+      return res.status(503).json({ error: "Service temporarily unavailable: database offline" });
+    }
     if (msg.includes("CORS")) {
       return res.status(403).json({ error: "Cross-origin request blocked" });
     }

@@ -71,8 +71,8 @@ export class GeminiService {
         provider: users,
       })
       .from(bids)
-      .leftJoin(users, eq(bids.provider_id, users.id))
-      .where(eq(bids.requirement_id, requirementId));
+      .leftJoin(users, eq(bids.providerId, users.id))
+      .where(eq(bids.requirementId, requirementId));
 
     if (!bidList || bidList.length === 0) {
       throw new Error("No bids found for this requirement to evaluate");
@@ -83,19 +83,19 @@ export class GeminiService {
       requirement: {
         title: req.title,
         sector: req.sector,
-        budgetInr: req.budget,
+        budgetInr: req.budget ?? req.maxBudget,
         timeline: req.timeline,
-        customData: req.custom_data,
+        customData: req.customData,
       },
       candidateBids: bidList.map((b, i) => ({
         index: i + 1,
         bidId: b.bid.id,
         providerName: b.provider?.name ?? "Contractor",
-        kycStatus: b.provider?.kyc_status ?? "pending",
+        kycStatus: b.provider?.kycStatus ?? "pending",
         city: b.provider?.city ?? "",
-        proposalText: b.bid.proposal_text,
-        bidAmountInr: b.bid.bid_amount,
-        milestoneCount: b.bid.milestone_count,
+        proposalText: b.bid.proposalText ?? b.bid.message,
+        bidAmountInr: b.bid.bidAmount,
+        milestoneCount: b.bid.milestoneCount,
       })),
     };
 

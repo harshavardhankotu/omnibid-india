@@ -107,11 +107,19 @@ export default function AdminRevenue() {
   const [isHarvestingReal, setIsHarvestingReal] = useState(false);
   const [realHarvestStats, setRealHarvestStats] = useState<any>(null);
 
+  const getAuthHeaders = (extra?: Record<string, string>): Record<string, string> => {
+    const token = typeof window !== "undefined" ? localStorage.getItem("omnibid_token") : null;
+    return {
+      ...(extra || {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+  };
+
   useEffect(() => {
-    fetch("/api/affiliate/live-config")
-      .then((r) => r.json())
+    fetch("/api/affiliate/live-config", { headers: getAuthHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d.config) {
+        if (d?.config) {
           if (d.config.cuelinksPubId) setCuelinksPubId(d.config.cuelinksPubId);
           if (d.config.amazonAssociateTag) setAmazonAssociateTag(d.config.amazonAssociateTag);
           if (d.config.merchantUpiId) setMerchantUpiId(d.config.merchantUpiId);
@@ -141,7 +149,7 @@ export default function AdminRevenue() {
 
       const res = await fetch("/api/affiliate/configure-live-links", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           cuelinksPubId: cuelinksPubId.trim(),
           amazonAssociateTag: amazonAssociateTag.trim(),
@@ -152,11 +160,12 @@ export default function AdminRevenue() {
 
       if (res.ok) {
         toast({
-          title: "💰 Real Payout Links & UPI Keys Saved!",
+          title: "Real Payout Links & UPI Keys Saved!",
           description: `Active UPI VPA: ${merchantUpiId || "Default"} • Cuelinks: ${cuelinksPubId ? "Active" : "Off"} • Amazon Tag: ${amazonAssociateTag || "None"}`,
         });
       } else {
-        throw new Error("Failed to save configuration");
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || `Failed to save configuration (${res.status})`);
       }
     } catch (e: any) {
       toast({
@@ -174,18 +183,19 @@ export default function AdminRevenue() {
     try {
       const res = await fetch("/api/affiliate/autonomous-cycle", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
       });
       if (res.ok) {
         const result = await res.json();
         setRealHarvestStats(result);
         toast({
-          title: "🏛️ 100% Real Indian Public Tenders Ingested!",
-          description: `Harvested ${result.realTendersHarvested ?? 0} verified tenders from Central Public Procurement Portal (CPPP) & Indian Procurement RSS. Total Active Tenders: ${result.activeTendersCount}.`,
+          title: "Public Tenders Ingested",
+          description: `Harvested ${result.realTendersHarvested ?? 0} tenders from CPPP / RSS sources. Total Active Tenders: ${result.activeTendersCount ?? 0}.`,
         });
         refetch();
       } else {
-        throw new Error("Tender scraper failed");
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || `Tender scraper failed (${res.status})`);
       }
     } catch (e: any) {
       toast({
@@ -203,21 +213,22 @@ export default function AdminRevenue() {
     try {
       const res = await fetch("/api/auctions/00000000-0000-0000-0000-000000000001/simulate-activity", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ forceAntiSniping: true }),
       });
       if (res.ok) {
         const result = await res.json();
         toast({
-          title: "⚡ War Room Liquidity Simulated!",
-          description: `3 competitive contractor bids placed! L1 dropped to ₹${result.newL1Amount?.toLocaleString("en-IN") || "N/A"}. Outbid: ${result.outbidContractor}. Anti-Sniping triggered: ${result.extended ? "YES (+120s)" : "NO"}.`,
+          title: "War Room Liquidity Simulated (Dev)",
+          description: `Competitive bids placed. L1: ₹${result.newL1Amount?.toLocaleString("en-IN") || "N/A"}. Anti-Sniping triggered: ${result.extended ? "YES (+120s)" : "NO"}.`,
         });
         refetch();
         refetchBroadcasts();
       } else {
+        const errBody = await res.json().catch(() => ({}));
         toast({
           title: "Simulation Failed",
-          description: "Could not trigger War Room liquidity simulation.",
+          description: errBody.error || "Could not trigger War Room liquidity simulation.",
           variant: "destructive",
         });
       }
@@ -232,12 +243,13 @@ export default function AdminRevenue() {
     }
   };
 
-  const { data, isLoading, refetch, isRefetching } = useQuery<RevenueStatsResponse>({
+  const { data, isLoading, isError, error, refetch, isRefetching } = useQuery<RevenueStatsResponse>({
     queryKey: ["admin-revenue-stats"],
     queryFn: async () => {
-      const res = await fetch("/api/affiliate/stats");
+      const res = await fetch("/api/affiliate/stats", { headers: getAuthHeaders() });
       if (!res.ok) {
-        throw new Error("Failed to fetch revenue statistics");
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || `Failed to fetch revenue statistics (${res.status})`);
       }
       return res.json();
     },
@@ -247,7 +259,7 @@ export default function AdminRevenue() {
   const { data: recentBroadcastsData, refetch: refetchBroadcasts } = useQuery({
     queryKey: ["recent-telegram-broadcasts"],
     queryFn: async () => {
-      const res = await fetch("/api/broadcasts/recent?limit=10");
+      const res = await fetch("/api/broadcasts/recent?limit=10", { headers: getAuthHeaders() });
       if (!res.ok) return { broadcasts: [] };
       return res.json();
     },
@@ -261,21 +273,22 @@ export default function AdminRevenue() {
     try {
       const res = await fetch("/api/affiliate/autonomous-cycle", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
       });
       if (res.ok) {
         const result = await res.json();
         setBlastResult(result);
         toast({
-          title: "Autonomous Distribution Dispatched!",
-          description: `Generated ${result.broadcastsCount || 3} campaign broadcasts for WhatsApp & Telegram.`,
+          title: "Distribution Cycle Dispatched",
+          description: `Generated ${result.broadcastsCount || 0} campaign broadcasts.`,
         });
         refetch();
         refetchBroadcasts();
       } else {
+        const errBody = await res.json().catch(() => ({}));
         toast({
           title: "Cycle Execution Failed",
-          description: "Could not trigger autonomous distribution cycle.",
+          description: errBody.error || "Could not trigger autonomous distribution cycle.",
           variant: "destructive",
         });
       }
@@ -290,15 +303,15 @@ export default function AdminRevenue() {
     }
   };
 
-  const metrics = data?.metrics || {
-    totalEscrowGmv: 850000,
-    platformTakeRateRevenue: 17000,
-    leadUnlockRevenue: 2970,
-    proContractorMrr: 14985,
-    totalAffiliateClicks: data?.totalClicks || 6,
-    affiliateRevenue: 6800,
-    epc: 42.5,
-    grossMonetizationRevenue: 41755,
+  const metrics: RevenueMetrics = data?.metrics || {
+    totalEscrowGmv: 0,
+    platformTakeRateRevenue: 0,
+    leadUnlockRevenue: 0,
+    proContractorMrr: 0,
+    totalAffiliateClicks: data?.totalClicks || 0,
+    affiliateRevenue: 0,
+    epc: 0,
+    grossMonetizationRevenue: 0,
   };
 
   const breakdownColors = ["#10B981", "#F59E0B", "#8B5CF6", "#06B6D4"];
@@ -352,6 +365,12 @@ export default function AdminRevenue() {
             </Button>
           </div>
         </div>
+
+        {isError && (
+          <div className="p-3.5 rounded-xl border border-destructive/40 bg-destructive/10 text-destructive text-xs font-medium">
+            Revenue analytics unavailable: {error instanceof Error ? error.message : "Sign in as an authorized Admin to view live figures."}
+          </div>
+        )}
 
         {/* Top 6 KPI Metric Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
@@ -635,16 +654,18 @@ export default function AdminRevenue() {
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
-                <Button
-                  size="sm"
-                  onClick={handleSimulateLiquidity}
-                  disabled={isSimulatingLiquidity}
-                  className="text-xs h-9 bg-amber-600 hover:bg-amber-700 text-white font-bold shadow-sm whitespace-nowrap"
-                  data-testid="button-simulate-liquidity-panel"
-                >
-                  <Zap className={`h-3.5 w-3.5 mr-1.5 ${isSimulatingLiquidity ? "animate-spin" : ""}`} />
-                  {isSimulatingLiquidity ? "Simulating Liquidity..." : "⚡ Simulate War Room Liquidity"}
-                </Button>
+                {import.meta.env.DEV && (
+                  <Button
+                    size="sm"
+                    onClick={handleSimulateLiquidity}
+                    disabled={isSimulatingLiquidity}
+                    className="text-xs h-9 bg-amber-600 hover:bg-amber-700 text-white font-bold shadow-sm whitespace-nowrap"
+                    data-testid="button-simulate-liquidity-panel"
+                  >
+                    <Zap className={`h-3.5 w-3.5 mr-1.5 ${isSimulatingLiquidity ? "animate-spin" : ""}`} />
+                    {isSimulatingLiquidity ? "Simulating Liquidity..." : "⚡ Simulate War Room Liquidity (Dev)"}
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   onClick={handleRunAutonomousCycle}
@@ -914,13 +935,7 @@ export default function AdminRevenue() {
             </CardHeader>
             <CardContent className="h-64 pt-2">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={data?.monthlyTrends || [
-                  { month: "May", escrow: 8000, leadUnlocks: 990, proSubscriptions: 4995, affiliateCommissions: 2400 },
-                  { month: "Jun", escrow: 11000, leadUnlocks: 1584, proSubscriptions: 7992, affiliateCommissions: 3800 },
-                  { month: "Jul", escrow: 13500, leadUnlocks: 2178, proSubscriptions: 10989, affiliateCommissions: 4500 },
-                  { month: "Aug", escrow: 15200, leadUnlocks: 2574, proSubscriptions: 12987, affiliateCommissions: 5600 },
-                  { month: "Sep", escrow: 17000, leadUnlocks: 2970, proSubscriptions: 14985, affiliateCommissions: 6800 },
-                ]}>
+                <BarChart data={data?.monthlyTrends || []}>
                   <CartesianGrid strokeDasharray="3 3" opacity={0.15} />
                   <XAxis dataKey="month" tick={{ fontSize: 11 }} />
                   <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `₹${v >= 1000 ? (v / 1000).toFixed(0) + "k" : v}`} />

@@ -170,10 +170,15 @@ router.post("/webhook/razorpay", async (req, res): Promise<void> => {
             .limit(1);
 
           await tx.insert(disputes).values({
-            escrow_id: escrow.id,
-            opened_by: reqRecord ? reqRecord.buyer_id : escrow.requirement_id,
+            requirementId: escrow.requirement_id,
+            bidId: escrow.bid_id,
+            escrowId: escrow.id,
+            raisedById: reqRecord ? reqRecord.buyerId : null,
+            openedBy: reqRecord ? reqRecord.buyerId : null,
+            title: "Razorpay Dispute Created",
+            description: `[Auto Razorpay Dispute] ${reason}`,
             reason: `[Auto Razorpay Dispute] ${reason}`,
-            evidence_urls: [],
+            evidenceUrls: [],
             status: "open",
           });
 

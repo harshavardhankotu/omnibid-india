@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import Layout from "@/components/layout";
 import { useAuth } from "@/lib/auth";
-import { useParams } from "wouter";
+import { Link, useParams } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -12,11 +12,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
 import { calculateEscrowBreakdown } from "@/lib/gstin-tds";
+import { BoqComparativeMatrix } from "@/components/boq-comparative-matrix";
 import {
   Layers, Lock, RotateCcw, CheckCircle2, AlertTriangle,
   Plus, Trash2, Trophy, BarChart3, Users, Gavel,
   Radio, Activity, Zap, TrendingDown, Sparkles, ExternalLink,
-  WifiOff, Clock,
+  WifiOff, Clock, Table2,
 } from "lucide-react";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
@@ -84,7 +85,7 @@ interface LeaderboardEntry {
   providerIsVerified?: boolean;
   providerCity?: string | null;
   hasGstin?: boolean;
-  bidAmount: number;
+  bidAmount: number | null;
   createdAt: string;
 }
 
@@ -105,6 +106,10 @@ export default function AdvancedAuction() {
   const isEnterprise = ["enterprise_buyer"].includes(user?.role ?? "");
   const isBuyer = ["buyer", "both", "retail_buyer", "enterprise_buyer"].includes(user?.role ?? "");
   const isProvider = ["provider", "both", "solo_provider", "agency_provider"].includes(user?.role ?? "");
+  const isAdmin =
+    (user?.role as string | undefined) === "admin" ||
+    (user?.trustScore ?? 0) >= 100 ||
+    user?.email?.endsWith?.("@omnibid.admin");
 
   const [auctionType, setAuctionType] = useState("standard");
   const [maxRounds, setMaxRounds] = useState(2);
@@ -113,9 +118,21 @@ export default function AdvancedAuction() {
   const [qualifiedIds, setQualifiedIds] = useState("");
   const [sealedRevealAt, setSealedRevealAt] = useState("");
   const [lots, setLots] = useState<Lot[]>([{ lotNumber: 1, title: "", description: "", city: "", maxBudget: "" }]);
-  const [activeTab, setActiveTab] = useState<"config" | "lots" | "vendor-ranking" | "rounds" | "live-stream">(
-    isBuyer ? "config" : "live-stream"
-  );
+  const [activeTab, setActiveTab] = useState<
+    "config" | "lots" | "vendor-ranking" | "rounds" | "live-stream" | "quote-comparison"
+  >(() => {
+    if (typeof window !== "undefined") {
+      const tabParam = new URLSearchParams(window.location.search).get("tab");
+      if (
+        tabParam === "quote-comparison" ||
+        tabParam === "live-stream" ||
+        tabParam === "vendor-ranking"
+      ) {
+        return tabParam;
+      }
+    }
+    return isBuyer ? "config" : "live-stream";
+  });
   const [liveBids, setLiveBids] = useState<Array<{ id: string; amount: number; status: string; createdAt: string }>>([]);
   const [streamConnected, setStreamConnected] = useState(false);
   const [lastHeartbeat, setLastHeartbeat] = useState<string>("");
@@ -243,70 +260,89 @@ export default function AdvancedAuction() {
     return () => clearInterval(interval);
   }, [remainingSeconds]);
 
-  // Real-time SSE Live Stream Connection
+  // Real-time SSE Live Stream Connection (authenticated via short-lived opaque ticket)
   useEffect(() => {
-    if (!requirementId) return;
+    if (!requirementId || !user) return;
 
-    const eventSource = new EventSource(`${BASE}/api/auctions/${requirementId}/live-stream`);
+    let cancelled = false;
+    let eventSource: EventSource | null = null;
 
-    eventSource.addEventListener("connected", () => {
-      setStreamConnected(true);
-    });
-
-    eventSource.addEventListener("SNAPSHOT_SYNC", (e: MessageEvent) => {
+    (async () => {
       try {
-        const parsed = JSON.parse(e.data);
-        if (parsed.leaderboard) setLeaderboard(parsed.leaderboard);
-        if (parsed.totalBids !== undefined) setTotalBidsCount(parsed.totalBids);
-        if (parsed.remainingSeconds !== undefined) setRemainingSeconds(parsed.remainingSeconds);
-        if (parsed.extended !== undefined) setIsAuctionExtended(Boolean(parsed.extended));
-      } catch (err) {
-        console.error("Failed to parse SNAPSHOT_SYNC", err);
-      }
-    });
-
-    eventSource.addEventListener("AUCTION_EXTENDED", (e: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(e.data);
-        setIsAuctionExtended(true);
-        setExtensionNotice("⚡ Anti-Sniping Protection: Auction extended by +120s due to last-minute L1 bid!");
-        if (parsed.remainingSeconds !== undefined) {
-          setRemainingSeconds(parsed.remainingSeconds);
-        } else {
-          setRemainingSeconds((prev) => (prev ?? 0) + 120);
-        }
-        toast({
-          title: "⚡ Anti-Sniping Protection Triggered!",
-          description: "Auction extended by +120s due to last-minute L1 bid!",
-          className: "border-amber-500 bg-amber-50 dark:bg-amber-950 text-amber-900 dark:text-amber-100",
+        const res = await authFetch(`/api/auctions/${requirementId}/stream-ticket`, {
+          method: "POST",
         });
-      } catch (err) {
-        console.error("Failed to parse AUCTION_EXTENDED", err);
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!data?.ticket || cancelled) return;
+
+        eventSource = new EventSource(
+          `${BASE}/api/auctions/${requirementId}/live-stream?ticket=${encodeURIComponent(data.ticket)}`
+        );
+
+        eventSource.addEventListener("connected", () => {
+          setStreamConnected(true);
+        });
+
+        eventSource.addEventListener("SNAPSHOT_SYNC", (e: MessageEvent) => {
+          try {
+            const parsed = JSON.parse(e.data);
+            if (parsed.leaderboard) setLeaderboard(parsed.leaderboard);
+            if (parsed.totalBids !== undefined) setTotalBidsCount(parsed.totalBids);
+            if (parsed.remainingSeconds !== undefined) setRemainingSeconds(parsed.remainingSeconds);
+            if (parsed.extended !== undefined) setIsAuctionExtended(Boolean(parsed.extended));
+          } catch (err) {
+            console.error("Failed to parse SNAPSHOT_SYNC", err);
+          }
+        });
+
+        eventSource.addEventListener("AUCTION_EXTENDED", (e: MessageEvent) => {
+          try {
+            const parsed = JSON.parse(e.data);
+            setIsAuctionExtended(true);
+            setExtensionNotice("⚡ Anti-Sniping Protection: Auction extended by +120s due to last-minute L1 bid!");
+            if (parsed.remainingSeconds !== undefined) {
+              setRemainingSeconds(parsed.remainingSeconds);
+            } else {
+              setRemainingSeconds((prev) => (prev ?? 0) + 120);
+            }
+            toast({
+              title: "⚡ Anti-Sniping Protection Triggered!",
+              description: "Auction extended by +120s due to last-minute L1 bid!",
+              className: "border-amber-500 bg-amber-50 dark:bg-amber-950 text-amber-900 dark:text-amber-100",
+            });
+          } catch (err) {
+            console.error("Failed to parse AUCTION_EXTENDED", err);
+          }
+        });
+
+        eventSource.addEventListener("bids_snapshot", (e: MessageEvent) => {
+          try {
+            const parsed = JSON.parse(e.data);
+            if (parsed.bids) setLiveBids(parsed.bids);
+          } catch (err) {
+            console.error("Failed to parse bids snapshot", err);
+          }
+        });
+
+        eventSource.addEventListener("heartbeat", () => {
+          setLastHeartbeat(new Date().toLocaleTimeString());
+        });
+
+        eventSource.onerror = () => {
+          setStreamConnected(false);
+        };
+      } catch {
+        setStreamConnected(false);
       }
-    });
-
-    eventSource.addEventListener("bids_snapshot", (e: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(e.data);
-        if (parsed.bids) setLiveBids(parsed.bids);
-      } catch (err) {
-        console.error("Failed to parse bids snapshot", err);
-      }
-    });
-
-    eventSource.addEventListener("heartbeat", () => {
-      setLastHeartbeat(new Date().toLocaleTimeString());
-    });
-
-    eventSource.onerror = () => {
-      setStreamConnected(false);
-    };
+    })();
 
     return () => {
-      eventSource.close();
+      cancelled = true;
+      eventSource?.close();
       setStreamConnected(false);
     };
-  }, [requirementId]);
+  }, [requirementId, user?.id]);
 
   const { data: config, isLoading: loadConfig } = useQuery({
     queryKey: ["auction-config", requirementId],
@@ -505,9 +541,9 @@ export default function AdvancedAuction() {
 
   // Active L1 calculation
   const currentL1Amount =
-    leaderboard.length > 0
+    leaderboard.length > 0 && typeof leaderboard[0].bidAmount === "number"
       ? leaderboard[0].bidAmount
-      : liveBids.length > 0
+      : liveBids.length > 0 && typeof liveBids[0].amount === "number"
       ? liveBids[0].amount
       : reqDetail?.maxBudget ?? 100000;
 
@@ -537,7 +573,8 @@ export default function AdvancedAuction() {
   const visibleTypes = AUCTION_TYPES.filter(t => t.roles.includes(user.role));
   const tabs = [
     ...(isBuyer ? [{ id: "config", label: "Auction Type" }] : []),
-    { id: "live-stream", label: "🔴 Live Reverse Auction & War Room" },
+    { id: "live-stream", label: "Live Reverse Auction & War Room" },
+    { id: "quote-comparison", label: "Quote Comparison Matrix" },
     ...(isBuyer && isEnterprise ? [{ id: "lots", label: "Multi-Lot" }, { id: "rounds", label: "Rounds" }] : []),
     ...(isBuyer ? [{ id: "vendor-ranking", label: "AI Vendor Ranking" }] : []),
   ] as { id: typeof activeTab; label: string }[];
@@ -569,15 +606,28 @@ export default function AdvancedAuction() {
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <Button
+              type="button"
               size="sm"
-              onClick={() => simulateLiveWarMutation.mutate()}
-              disabled={simulateLiveWarMutation.isPending}
-              className="bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs h-8 shadow-sm flex items-center gap-1.5"
-              data-testid="simulate-live-bidding-war-button"
+              variant="outline"
+              onClick={() => setActiveTab("quote-comparison")}
+              className="text-xs h-8 whitespace-nowrap shrink-0"
+              data-testid="button-open-quote-comparison-tab"
             >
-              <Zap className={`h-3.5 w-3.5 ${simulateLiveWarMutation.isPending ? "animate-spin" : ""}`} />
-              ⚡ Simulate Live Bidding War
+              <Table2 className="h-3.5 w-3.5 mr-1.5" />
+              Quote Matrix
             </Button>
+            {import.meta.env.DEV && isAdmin && (
+              <Button
+                size="sm"
+                onClick={() => simulateLiveWarMutation.mutate()}
+                disabled={simulateLiveWarMutation.isPending}
+                className="bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs h-8 shadow-sm flex items-center gap-1.5"
+                data-testid="simulate-live-bidding-war-button"
+              >
+                <Zap className={`h-3.5 w-3.5 ${simulateLiveWarMutation.isPending ? "animate-spin" : ""}`} />
+                ⚡ Simulate Live Bidding War (Dev)
+              </Button>
+            )}
             {config && !loadConfig && (
               <Badge variant="outline" className="text-xs capitalize">{config.auctionType || "reverse"}</Badge>
             )}
@@ -769,17 +819,19 @@ export default function AdvancedAuction() {
                 </div>
 
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => simulateLiveWarMutation.mutate()}
-                    disabled={simulateLiveWarMutation.isPending}
-                    className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40 font-bold text-xs h-7 flex items-center gap-1 shadow-xs"
-                    data-testid="simulate-live-bidding-war-status-button"
-                  >
-                    <Zap className={`h-3 w-3 ${simulateLiveWarMutation.isPending ? "animate-spin" : ""}`} />
-                    ⚡ Simulate Live Bidding War
-                  </Button>
+                  {import.meta.env.DEV && isAdmin && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => simulateLiveWarMutation.mutate()}
+                      disabled={simulateLiveWarMutation.isPending}
+                      className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40 font-bold text-xs h-7 flex items-center gap-1 shadow-xs"
+                      data-testid="simulate-live-bidding-war-status-button"
+                    >
+                      <Zap className={`h-3 w-3 ${simulateLiveWarMutation.isPending ? "animate-spin" : ""}`} />
+                      ⚡ Simulate Live Bidding War (Dev)
+                    </Button>
+                  )}
                   {remainingSeconds !== null && (
                     <Badge variant="outline" className="text-xs font-mono font-bold px-2.5 py-1 border-primary/40 bg-background flex items-center gap-1">
                       <Clock className="h-3.5 w-3.5 text-primary" />
@@ -930,7 +982,8 @@ export default function AdvancedAuction() {
                           const isL1 = entry.rank === "L1" || idx === 0;
                           const isL2 = entry.rank === "L2" || idx === 1;
                           const isL3 = entry.rank === "L3" || idx === 2;
-                          const diff = entry.bidAmount - currentL1Amount;
+                          const diff =
+                            typeof entry.bidAmount === "number" ? entry.bidAmount - currentL1Amount : 0;
 
                           return (
                             <tr
@@ -984,10 +1037,14 @@ export default function AdvancedAuction() {
                                 </div>
                               </td>
                               <td className="py-2.5 px-3 text-right font-extrabold text-foreground">
-                                ₹{entry.bidAmount.toLocaleString("en-IN")}
+                                {typeof entry.bidAmount === "number"
+                                  ? `₹${entry.bidAmount.toLocaleString("en-IN")}`
+                                  : "Sealed"}
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono text-[11px]">
-                                {isL1 ? (
+                                {typeof entry.bidAmount !== "number" ? (
+                                  <span className="text-muted-foreground">Sealed</span>
+                                ) : isL1 ? (
                                   <span className="text-green-600 font-bold">Leading L1</span>
                                 ) : (
                                   <span className="text-amber-600 dark:text-amber-400">
@@ -1356,6 +1413,40 @@ export default function AdvancedAuction() {
                 ))}
               </div>
             )}
+          </div>
+        )}
+        {/* Quote Comparison Matrix tab */}
+        {activeTab === "quote-comparison" && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <p className="text-xs text-muted-foreground">
+                Side-by-side supplier bid evaluation across price, budget savings, KYC verification, and delivery commitment.
+              </p>
+              <div className="flex items-center gap-2">
+                <Link
+                  href={`/quote-comparison/${requirementId}`}
+                  className="text-xs font-medium text-primary hover:underline whitespace-nowrap"
+                >
+                  Open Fullscreen Matrix
+                </Link>
+                <span className="text-muted-foreground" aria-hidden="true">·</span>
+                <Link
+                  href={`/requirements/${requirementId}`}
+                  className="text-xs font-medium text-primary hover:underline whitespace-nowrap"
+                >
+                  Requirement &amp; Award Page
+                </Link>
+              </div>
+            </div>
+            <BoqComparativeMatrix
+              requirementTitle={reqDetail?.title || "Active Reverse Auction"}
+              customData={reqDetail?.customData}
+              bids={Array.isArray(reqDetail?.bids) ? reqDetail.bids : []}
+              maxBudget={Number(reqDetail?.maxBudget || 0)}
+              isTwoEnvelope={reqDetail?.bidType === "two_envelope"}
+              isOwner={Boolean(user?.id && reqDetail?.buyerId === user.id)}
+              showEmptyState
+            />
           </div>
         )}
       </div>

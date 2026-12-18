@@ -139,15 +139,7 @@ router.get("/auth/me", requireAuth, async (req, res): Promise<void> => {
     res.status(404).json({ error: "User not found" });
     return;
   }
-  let subscriptionTier = "free";
-  try {
-    const { db: schemaDb } = await import("../db/connection.js");
-    const { users: schemaUsers } = await import("../db/schema.js");
-    const [su] = await schemaDb.select().from(schemaUsers).where(eq(schemaUsers.id, user.id));
-    if (su?.subscription_tier === "pro") {
-      subscriptionTier = "pro";
-    }
-  } catch {}
+  const subscriptionTier = user.subscriptionTier === "pro" ? "pro" : "free";
 
   res.json({
     id: user.id,

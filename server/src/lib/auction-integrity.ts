@@ -306,3 +306,72 @@ export function isSafeHttpUrl(rawUrl: string | undefined | null): boolean {
     return false;
   }
 }
+
+export interface SealedPrivacyEvaluation {
+  isTwoEnvelope: boolean;
+  isSealedAuction: boolean;
+  isSealedUnrevealed: boolean;
+  hideFinancial: boolean;
+  maskIdentity: boolean;
+}
+
+export function evaluateBidPrivacyForViewer(params: {
+  requirement: {
+    bidType?: string | null;
+    auctionType?: string | null;
+    sealedRevealed?: boolean | null;
+    status?: string | null;
+    auctionEndsAt?: Date | string | null;
+    customData?: unknown;
+  };
+  bid: {
+    providerId: string;
+    status: string;
+  };
+  viewerUserId?: string | null;
+  isAdminViewer?: boolean;
+}): SealedPrivacyEvaluation {
+  const { requirement, bid, viewerUserId, isAdminViewer = false } = params;
+  const rules = extractAuctionRules(requirement.customData);
+  const isTwoEnvelope = requirement.bidType === "two_envelope";
+  const isSealedAuction = requirement.auctionType === "sealed";
+  const isSealedUnrevealed = isSealedAuction && !Boolean(requirement.sealedRevealed);
+  const isMyBid = Boolean(viewerUserId && viewerUserId === bid.providerId);
+  const isApproved = bid.status === "envelope_a_approved" || bid.status === "accepted";
+
+  const hideFinancial =
+    !isMyBid &&
+    !isAdminViewer &&
+    ((isTwoEnvelope && !isApproved) || isSealedUnrevealed);
+
+  const endsAtMs = requirement.auctionEndsAt
+    ? new Date(requirement.auctionEndsAt).getTime()
+    : 0;
+  const isAuctionStillLive =
+    requirement.status === "open" && Number.isFinite(endsAtMs) && endsAtMs > Date.now();
+
+  const maskIdentity =
+    !isMyBid &&
+    !isAdminViewer &&
+    isAuctionStillLive &&
+    (rules.sealedLiveIdentities || isSealedUnrevealed);
+
+  return {
+    isTwoEnvelope,
+    isSealedAuction,
+    isSealedUnrevealed,
+    hideFinancial,
+    maskIdentity,
+  };
+}
+
+export function shouldHideAggregateLowestBid(requirement: {
+  bidType?: string | null;
+  auctionType?: string | null;
+  sealedRevealed?: boolean | null;
+}): boolean {
+  if (requirement.auctionType === "sealed" && !requirement.sealedRevealed) {
+    return true;
+  }
+  return false;
+}

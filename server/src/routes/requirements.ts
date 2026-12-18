@@ -1,10 +1,11 @@
 import { Router, type IRouter } from "express";
-import { eq, and, desc, count, min, sql, ilike, or, isNull } from "drizzle-orm";
+import { eq, and, desc, count, min, sql, ilike, or, isNull, inArray } from "drizzle-orm";
 import { db, requirementsTable, categoriesTable, usersTable, bidsTable, reviewsTable, providerSubscriptionsTable, paymentsTable } from "@omnibid/db";
 import { CreateRequirementBody, ListRequirementsQueryParams, AcceptBidBody } from "@omnibid/api-zod";
 import { requireAuth, optionalAuth } from "../middlewares/auth";
 import { isAdminIdentity } from "../lib/security.js";
 import { notifyUser } from "../lib/notifications";
+import { calculateUnifiedTaxAndEscrow } from "../lib/gstin-tds.js";
 import {
   subscribeToRequirement,
   unsubscribeFromRequirement,
@@ -21,12 +22,14 @@ import {
   recordRequirementActivity,
 } from "../services/activity-log.service.js";
 import {
+  evaluateBidPrivacyForViewer,
   extractAuctionRules,
   extractBoqQuotesMap,
   extractMilestones,
   formatSealedBidderAlias,
   isSafeHttpUrl,
   sanitizeRequirementCustomData,
+  shouldHideAggregateLowestBid,
 } from "../lib/auction-integrity.js";
 import { avg } from "drizzle-orm";
 import { ThinkingLevel, Type } from "@google/genai";
@@ -40,6 +43,53 @@ import {
 } from "../lib/gemini.js";
 
 const router: IRouter = Router();
+
+async function getVisibleRequirementBidStats(
+  requirement: typeof requirementsTable.$inferSelect,
+  isAdminViewer: boolean
+): Promise<{
+  bidCount: number;
+  lowestBid: number | null;
+  highestBid: number | null;
+  avgBid: number | null;
+}> {
+  const allBids = await db
+    .select({
+      bidAmount: bidsTable.bidAmount,
+      status: bidsTable.status,
+    })
+    .from(bidsTable)
+    .where(eq(bidsTable.requirementId, requirement.id));
+
+  const nonRejected = allBids.filter(
+    (b) => b.status !== "withdrawn" && b.status !== "rejected"
+  );
+  const bidCount = nonRejected.length;
+
+  if (shouldHideAggregateLowestBid(requirement) && !isAdminViewer) {
+    return { bidCount, lowestBid: null, highestBid: null, avgBid: null };
+  }
+
+  const visibleFinancialBids = nonRejected.filter((b) => {
+    const amt = Number(b.bidAmount);
+    if (!Number.isFinite(amt) || amt <= 0) return false;
+    if (requirement.bidType === "two_envelope" && !isAdminViewer) {
+      return b.status === "envelope_a_approved" || b.status === "accepted";
+    }
+    return b.status === "active" || b.status === "envelope_a_approved" || b.status === "accepted";
+  });
+
+  if (visibleFinancialBids.length === 0) {
+    return { bidCount, lowestBid: null, highestBid: null, avgBid: null };
+  }
+
+  const amounts = visibleFinancialBids.map((b) => Number(b.bidAmount));
+  const lowestBid = Math.min(...amounts);
+  const highestBid = Math.max(...amounts);
+  const avgBid = amounts.reduce((sum, v) => sum + v, 0) / amounts.length;
+
+  return { bidCount, lowestBid, highestBid, avgBid };
+}
 
 function formatReq(r: typeof requirementsTable.$inferSelect, cat: typeof categoriesTable.$inferSelect, buyer: typeof usersTable.$inferSelect, bidCount: number, lowestBid: number | null) {
   return {
@@ -114,15 +164,13 @@ router.get("/requirements", optionalAuth, async (req, res): Promise<void> => {
     .from(requirementsTable)
     .where(and(...conditions));
 
+  const isAdminViewer = isAdminIdentity(req.user);
   const results = await Promise.all(rows.map(async (r) => {
     const [cat] = await db.select().from(categoriesTable).where(eq(categoriesTable.id, r.categoryId));
     const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, r.buyerId));
-    const [bidStats] = await db
-      .select({ count: count(), minBid: min(bidsTable.bidAmount) })
-      .from(bidsTable)
-      .where(and(eq(bidsTable.requirementId, r.id), eq(bidsTable.status, "active")));
+    const stats = await getVisibleRequirementBidStats(r, isAdminViewer);
 
-    return formatReq(r, cat, buyer, Number(bidStats?.count ?? 0), bidStats?.minBid ? Number(bidStats.minBid) : null);
+    return formatReq(r, cat, buyer, stats.bidCount, stats.lowestBid);
   }));
 
   res.json({ requirements: results, total: Number(total) });
@@ -192,14 +240,12 @@ router.get("/requirements/my", requireAuth, async (req, res): Promise<void> => {
     .where(eq(requirementsTable.buyerId, req.user!.userId))
     .orderBy(desc(requirementsTable.createdAt));
 
+  const isAdminViewer = isAdminIdentity(req.user);
   const results = await Promise.all(rows.map(async (r) => {
     const [cat] = await db.select().from(categoriesTable).where(eq(categoriesTable.id, r.categoryId));
     const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, r.buyerId));
-    const [bidStats] = await db
-      .select({ count: count(), minBid: min(bidsTable.bidAmount) })
-      .from(bidsTable)
-      .where(eq(bidsTable.requirementId, r.id));
-    return formatReq(r, cat, buyer, Number(bidStats?.count ?? 0), bidStats?.minBid ? Number(bidStats.minBid) : null);
+    const stats = await getVisibleRequirementBidStats(r, isAdminViewer);
+    return formatReq(r, cat, buyer, stats.bidCount, stats.lowestBid);
   }));
 
   res.json(results);
@@ -212,6 +258,7 @@ router.get("/requirements/saved", requireAuth, async (req, res): Promise<void> =
     return;
   }
 
+  const isAdminViewer = isAdminIdentity(req.user);
   const hydrated = await Promise.all(
     entries.map(async ({ requirementId, savedAt }) => {
       const [r] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
@@ -219,12 +266,9 @@ router.get("/requirements/saved", requireAuth, async (req, res): Promise<void> =
       const [cat] = await db.select().from(categoriesTable).where(eq(categoriesTable.id, r.categoryId));
       const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, r.buyerId));
       if (!cat || !buyer) return null;
-      const [bidStats] = await db
-        .select({ count: count(), minBid: min(bidsTable.bidAmount) })
-        .from(bidsTable)
-        .where(and(eq(bidsTable.requirementId, r.id), eq(bidsTable.status, "active")));
+      const stats = await getVisibleRequirementBidStats(r, isAdminViewer);
       return {
-        ...formatReq(r, cat, buyer, Number(bidStats?.count ?? 0), bidStats?.minBid ? Number(bidStats.minBid) : null),
+        ...formatReq(r, cat, buyer, stats.bidCount, stats.lowestBid),
         savedAt,
       };
     })
@@ -270,28 +314,23 @@ router.delete("/requirements/:id/bookmark", requireAuth, async (req, res): Promi
   });
 });
 
-router.get("/requirements/stats/:id", async (req, res): Promise<void> => {
+router.get("/requirements/stats/:id", optionalAuth, async (req, res): Promise<void> => {
   const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, id));
+  if (!requirement) {
+    res.status(404).json({ error: "Requirement not found" });
+    return;
+  }
 
-  const [stats] = await db
-    .select({
-      count: count(),
-      minBid: min(bidsTable.bidAmount),
-      maxBid: sql<string>`MAX(${bidsTable.bidAmount})`,
-      avgBid: sql<string>`AVG(${bidsTable.bidAmount})`,
-    })
-    .from(bidsTable)
-    .where(and(eq(bidsTable.requirementId, id), eq(bidsTable.status, "active")));
-
-  const bidCount = Number(stats?.count ?? 0);
+  const stats = await getVisibleRequirementBidStats(requirement, isAdminIdentity(req.user));
 
   res.json({
     requirementId: id,
-    bidCount,
-    lowestBid: stats?.minBid ? Number(stats.minBid) : null,
-    highestBid: stats?.maxBid ? Number(stats.maxBid) : null,
-    avgBid: stats?.avgBid ? Number(stats.avgBid) : null,
-    isBidWar: bidCount >= 5,
+    bidCount: stats.bidCount,
+    lowestBid: stats.lowestBid,
+    highestBid: stats.highestBid,
+    avgBid: stats.avgBid,
+    isBidWar: stats.bidCount >= 5,
   });
 });
 
@@ -304,10 +343,21 @@ router.get("/requirements/:id/subscribe", optionalAuth, async (req, res): Promis
     return;
   }
 
+  const isAdminViewer = isAdminIdentity(req.user);
   const allBids = await db.select().from(bidsTable).where(eq(bidsTable.requirementId, id));
-  const activeAmounts = allBids
-    .filter((b) => (b.status === "active" || b.status === "envelope_a_approved") && Number(b.bidAmount) > 0)
-    .map((b) => Number(b.bidAmount));
+  const hideOverallLowest = shouldHideAggregateLowestBid(requirement) && !isAdminViewer;
+  const activeAmounts = hideOverallLowest
+    ? []
+    : allBids
+        .filter((b) => {
+          const amt = Number(b.bidAmount);
+          if (amt <= 0) return false;
+          if (requirement.bidType === "two_envelope") {
+            return b.status === "envelope_a_approved" || b.status === "accepted";
+          }
+          return b.status === "active" || b.status === "envelope_a_approved" || b.status === "accepted";
+        })
+        .map((b) => Number(b.bidAmount));
   const overallLowestBid = activeAmounts.length > 0 ? Math.min(...activeAmounts) : null;
 
   const userAmounts = req.user
@@ -315,7 +365,8 @@ router.get("/requirements/:id/subscribe", optionalAuth, async (req, res): Promis
         .filter(
           (b) =>
             b.providerId === req.user!.userId &&
-            (b.status === "active" || b.status === "envelope_a_approved") &&
+            b.status !== "withdrawn" &&
+            b.status !== "rejected" &&
             Number(b.bidAmount) > 0
         )
         .map((b) => Number(b.bidAmount))
@@ -343,17 +394,29 @@ router.post("/requirements/:id/subscribe", requireAuth, async (req, res): Promis
 
   subscribeToRequirement(id, req.user!.userId);
 
+  const isAdminViewer = isAdminIdentity(req.user);
   const allBids = await db.select().from(bidsTable).where(eq(bidsTable.requirementId, id));
-  const activeAmounts = allBids
-    .filter((b) => (b.status === "active" || b.status === "envelope_a_approved") && Number(b.bidAmount) > 0)
-    .map((b) => Number(b.bidAmount));
+  const hideOverallLowest = shouldHideAggregateLowestBid(requirement) && !isAdminViewer;
+  const activeAmounts = hideOverallLowest
+    ? []
+    : allBids
+        .filter((b) => {
+          const amt = Number(b.bidAmount);
+          if (amt <= 0) return false;
+          if (requirement.bidType === "two_envelope") {
+            return b.status === "envelope_a_approved" || b.status === "accepted";
+          }
+          return b.status === "active" || b.status === "envelope_a_approved" || b.status === "accepted";
+        })
+        .map((b) => Number(b.bidAmount));
   const overallLowestBid = activeAmounts.length > 0 ? Math.min(...activeAmounts) : null;
 
   const userAmounts = allBids
     .filter(
       (b) =>
         b.providerId === req.user!.userId &&
-        (b.status === "active" || b.status === "envelope_a_approved") &&
+        b.status !== "withdrawn" &&
+        b.status !== "rejected" &&
         Number(b.bidAmount) > 0
     )
     .map((b) => Number(b.bidAmount));
@@ -409,18 +472,26 @@ router.get("/requirements/:id", optionalAuth, async (req, res): Promise<void> =>
   const [cat] = await db.select().from(categoriesTable).where(eq(categoriesTable.id, requirement.categoryId));
   const [buyer] = await db.select().from(usersTable).where(eq(usersTable.id, requirement.buyerId));
 
-  const bids = await db
+  const isAdminUser = isAdminIdentity(req.user);
+  const isSealedUnrevealed = requirement.auctionType === "sealed" && !requirement.sealedRevealed;
+
+  const rawBids = await db
     .select()
     .from(bidsTable)
     .where(eq(bidsTable.requirementId, id))
-    .orderBy(desc(bidsTable.isHighlighted), bidsTable.bidAmount);
+    .orderBy(desc(bidsTable.isHighlighted), bidsTable.createdAt);
 
-  const auctionRules = extractAuctionRules(requirement.customData);
+  // Neutralize ordering when sealed bids have not been revealed to prevent rank inference
+  const bids =
+    isSealedUnrevealed && !isAdminUser
+      ? rawBids
+      : [...rawBids].sort(
+          (a, b) =>
+            Number(b.isHighlighted) - Number(a.isHighlighted) ||
+            Number(a.bidAmount) - Number(b.bidAmount)
+        );
+
   const boqQuotesMap = extractBoqQuotesMap(requirement.customData);
-  const isAuctionStillLive =
-    requirement.status === "open" &&
-    new Date(requirement.auctionEndsAt).getTime() > Date.now();
-  const isAdminUser = isAdminIdentity(req.user);
 
   // Deterministic bidder alias ordering by earliest bid timestamp when sealed live identities is active
   const aliasByProviderId = new Map<string, string>();
@@ -437,22 +508,30 @@ router.get("/requirements/:id", optionalAuth, async (req, res): Promise<void> =>
     const [provider] = await db.select().from(usersTable).where(eq(usersTable.id, b.providerId));
     const [reviewStats] = await db.select({ avg: avg(reviewsTable.rating), count: count() }).from(reviewsTable).where(eq(reviewsTable.revieweeId, b.providerId));
     const [sub] = await db.select().from(providerSubscriptionsTable).where(eq(providerSubscriptionsTable.providerId, b.providerId));
-    const isTwoEnvelope = requirement.bidType === "two_envelope";
+    const privacy = evaluateBidPrivacyForViewer({
+      requirement,
+      bid: b,
+      viewerUserId: req.user?.userId,
+      isAdminViewer: isAdminUser,
+    });
     const isMyBid = req.user?.userId === b.providerId;
     const canViewEnvelopeA =
       isMyBid || requirement.buyerId === req.user?.userId || isAdminUser;
-    const isApproved = b.status === "envelope_a_approved" || b.status === "accepted";
-    const hideFinancial = isTwoEnvelope && !isMyBid && !isApproved && !isAdminUser;
+    const hideFinancial = privacy.hideFinancial;
     const bidAmount = hideFinancial ? 0 : Number(b.bidAmount);
-    const shouldMaskIdentity =
-      auctionRules.sealedLiveIdentities && isAuctionStillLive && !isMyBid && !isAdminUser;
+    const shouldMaskIdentity = privacy.maskIdentity;
 
     return {
       id: b.id,
       requirementId: b.requirementId,
       providerId: shouldMaskIdentity ? "" : b.providerId,
       bidAmount,
-      message: hideFinancial ? "Financial bid hidden until Envelope A approval" : b.message,
+      bidAmountSealed: hideFinancial,
+      message: hideFinancial
+        ? privacy.isSealedUnrevealed
+          ? "Financial bid sealed until reveal"
+          : "Financial bid hidden until Envelope A approval"
+        : b.message,
       proofOfWork: shouldMaskIdentity ? null : b.proofOfWork,
       portfolioUrl: shouldMaskIdentity ? null : b.portfolioUrl,
       estimatedCompletion: b.estimatedCompletion,
@@ -479,13 +558,10 @@ router.get("/requirements/:id", optionalAuth, async (req, res): Promise<void> =>
     };
   }));
 
-  const [bidStats] = await db
-    .select({ count: count(), minBid: min(bidsTable.bidAmount) })
-    .from(bidsTable)
-    .where(and(eq(bidsTable.requirementId, id), eq(bidsTable.status, "active")));
+  const stats = await getVisibleRequirementBidStats(requirement, isAdminUser);
 
   res.json({
-    ...formatReq(requirement, cat, buyer, Number(bidStats?.count ?? 0), bidStats?.minBid ? Number(bidStats.minBid) : null),
+    ...formatReq(requirement, cat, buyer, stats.bidCount, stats.lowestBid),
     buyer: {
       id: buyer.id,
       name: buyer.name,
@@ -598,6 +674,18 @@ router.post("/requirements/:id/accept-bid", requireAuth, async (req, res): Promi
     return;
   }
 
+  const [buyerTaxUser] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
+  const [providerTaxUser] = await db.select().from(usersTable).where(eq(usersTable.id, bid.providerId));
+  const unifiedCalc = calculateUnifiedTaxAndEscrow({
+    bidAmountInr: Number(bid.bidAmount),
+    sector: requirement.sector || "Construction",
+    vendorEntityType: providerTaxUser?.entityType || "company",
+    providerGstinOrPan: providerTaxUser?.gstin || providerTaxUser?.gstNumber || providerTaxUser?.panNumber || null,
+    buyerStateCode: buyerTaxUser?.stateCode || null,
+    providerStateCode: providerTaxUser?.stateCode || null,
+    includePlatformGstInBuyerPayable: false,
+  });
+
   const prevStatus = requirement.status;
   const award = await db.transaction(async (tx) => {
     const [updatedRequirement] = await tx.update(requirementsTable)
@@ -609,22 +697,16 @@ router.post("/requirements/:id/accept-bid", requireAuth, async (req, res): Promi
     await tx.update(bidsTable).set({ status: "accepted" }).where(eq(bidsTable.id, parsed.data.bidId));
     await tx.update(bidsTable).set({ status: "rejected" }).where(and(eq(bidsTable.requirementId, id), sql`${bidsTable.id} != ${parsed.data.bidId}`));
 
-    // Integer-paise calculation (buyer pays bid + 2% platform fee; contractor receives bid minus estimated TDS above ₹30,000 — NEEDS PROFESSIONAL REVIEW)
-    const totalPaise = Math.round(Number(bid.bidAmount) * 100);
-    const platformFeePaise = Number((BigInt(totalPaise) * 200n + 5000n) / 10000n);
-    const tdsPaise = totalPaise > 3_000_000 ? Number((BigInt(totalPaise) * 200n + 5000n) / 10000n) : 0;
-    const netToProviderPaise = Math.max(0, totalPaise - tdsPaise);
-
     await tx.insert(paymentsTable).values({
       requirementId: id,
       bidId: parsed.data.bidId,
       buyerId: req.user!.userId,
       providerId: bid.providerId,
-      totalAmount: (totalPaise / 100).toFixed(2),
-      platformFeePercent: "2.00",
-      platformFeeAmount: (platformFeePaise / 100).toFixed(2),
-      tdsAmount: (tdsPaise / 100).toFixed(2),
-      netToProvider: (netToProviderPaise / 100).toFixed(2),
+      totalAmount: (unifiedCalc.bidPaise / 100).toFixed(2),
+      platformFeePercent: (unifiedCalc.platformFeeBps / 100).toFixed(2),
+      platformFeeAmount: (unifiedCalc.platformFeePaise / 100).toFixed(2),
+      tdsAmount: (unifiedCalc.tds.tdsPaise / 100).toFixed(2),
+      netToProvider: (unifiedCalc.netProviderPayoutPaise / 100).toFixed(2),
       mobilizationAdvancePct: 0,
       advanceReleased: false,
       // Never mark a transaction paid/held without authenticated payment-provider confirmation
@@ -678,10 +760,22 @@ router.get("/requirements/:id/smart-match", requireAuth, async (req, res): Promi
     return;
   }
 
+  if (requirement.auctionType === "sealed" && !requirement.sealedRevealed && !isAdminIdentity(req.user)) {
+    res.status(409).json({
+      error: "Sealed bids cannot be evaluated with Smart Match until the auction is revealed.",
+    });
+    return;
+  }
+
   const bids = await db
     .select()
     .from(bidsTable)
-    .where(and(eq(bidsTable.requirementId, id), eq(bidsTable.status, "active")));
+    .where(
+      and(
+        eq(bidsTable.requirementId, id),
+        inArray(bidsTable.status, ["active", "envelope_a_approved"])
+      )
+    );
 
   if (bids.length === 0) {
     res.json({

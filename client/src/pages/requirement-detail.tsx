@@ -39,7 +39,7 @@ import { useToast } from "@/hooks/use-toast";
 import { supabase } from "@/lib/supabase";
 import { getCategoryIcon } from "@/lib/category-icons";
 import { useI18n } from "@/lib/i18n";
-import { calculateEscrowBreakdown, validateGSTIN } from "@/lib/gstin-tds";
+import { calculateUnifiedTaxAndEscrow, validateGSTIN } from "@/lib/gstin-tds";
 import { RazorpayCheckoutModal } from "@/components/razorpay-checkout-modal";
 import { ContractFeedback } from "@/components/contract-feedback";
 import { AuctionBidTrendChart } from "@/components/auction-bid-trend-chart";
@@ -78,6 +78,7 @@ import {
   Smartphone,
   Sparkles,
   Star,
+  Table2,
   Trophy,
   User,
   UserCheck,
@@ -255,6 +256,16 @@ export default function RequirementDetail() {
       supabase.removeChannel(channel);
     };
   }, [id, qc, toast]);
+
+  useEffect(() => {
+    if (!req || typeof window === "undefined") return;
+    if (window.location.hash === "#quote-comparison-matrix") {
+      const timer = window.setTimeout(() => {
+        document.getElementById("quote-comparison-matrix")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 120);
+      return () => window.clearTimeout(timer);
+    }
+  }, [req]);
 
   const acceptBidMutation = useAcceptBid();
   const createDisputeMutation = useCreateDispute();
@@ -494,15 +505,18 @@ export default function RequirementDetail() {
 
   const l1Bid = req?.bids && req.bids.length > 0 ? [...req.bids].sort((a, b) => a.bidAmount - b.bidAmount)[0] : null;
   const l1Gross = l1Bid ? l1Bid.bidAmount : 0;
-  const contractorGstin = (l1Bid as any)?.providerGstin || (l1Bid as any)?.gstNumber || "36ABCDE1234F1Z5";
+  const contractorGstin = (l1Bid as any)?.providerGstin || (l1Bid as any)?.gstNumber || "";
   const gstinValidation = validateGSTIN(contractorGstin);
-  const l1Breakdown = calculateEscrowBreakdown({
-    grossAmountInr: l1Gross,
-    gstinOrPan: contractorGstin,
+  const l1Breakdown = calculateUnifiedTaxAndEscrow({
+    bidAmountInr: l1Gross,
+    sector: (req as { sector?: string | null } | undefined)?.sector || req?.categoryName || "Construction",
+    providerGstinOrPan: contractorGstin || null,
   });
-  const l1Fee = l1Breakdown.platformFeeInr;
-  const l1Tds = l1Breakdown.tdsInr;
-  const l1Net = l1Breakdown.netSettlementInr;
+  const l1Fee = l1Breakdown.platformFeePaise / 100;
+  const l1FeeGst = l1Breakdown.platformFeeGst.totalGstPaise / 100;
+  const l1BuyerTotal = l1Breakdown.buyerEscrowTotalPaise / 100;
+  const l1Tds = l1Breakdown.tds.tdsAmountInr;
+  const l1Net = l1Breakdown.netProviderPayoutPaise / 100;
 
   const getWhatsAppBroadcastText = () => {
     const origin = typeof window !== "undefined" ? window.location.origin : "";
@@ -515,7 +529,7 @@ export default function RequirementDetail() {
         `📋 *काम / टेंडर*: ${req?.title}\n` +
         `📍 *स्थान*: ${req?.city || "पूरे भारत में"}, ${req?.state || ""}\n` +
         `💰 *अधिकतम बजट*: ₹${Number(req?.maxBudget || 0).toLocaleString("en-IN")}\n` +
-        `🛡️ *एस्क्रो सुरक्षा*: 100% सुरक्षित भुगतान गारंटी\n\n` +
+        `🛡️ *वर्कफ़्लो*: माइलस्टोन-आधारित BOQ और भुगतान ट्रैकिंग\n\n` +
         `⚡ *लाइव रिवर्स ऑक्शन वॉर रूम में बोली लगाएं*:\n${warRoomUrl}\n\n` +
         `💼 *इस टेंडर हेतु वर्किंग कैपिटल / मटेरियल लोन (₹50 लाख तक)*:\n${affiliateUrl}`
       );
@@ -527,7 +541,7 @@ export default function RequirementDetail() {
         `📋 *పని / అవసరం*: ${req?.title}\n` +
         `📍 *ప్రాంతం*: ${req?.city || "ఆల్ ఇండియా"}, ${req?.state || ""}\n` +
         `💰 *గరిష్ట బడ్జెట్*: ₹${Number(req?.maxBudget || 0).toLocaleString("en-IN")}\n` +
-        `🛡️ *భద్రత*: 100% ఎస్క్రో పేమెంట్ రక్షణ\n\n` +
+        `🛡️ *వర్క్‌ఫ్లో*: మైలురాళ్ల ఆధారిత BOQ మరియు చెల్లింపు ట్రాకింగ్\n\n` +
         `⚡ *లైవ్ రివర్స్ వేలంలో పాల్గొనండి*:\n${warRoomUrl}\n\n` +
         `💼 *వర్కింగ్ క్యాపిటల్ & మెటీరియల్ లోన్ (₹50 లక్షల వరకు)*:\n${affiliateUrl}`
       );
@@ -538,7 +552,7 @@ export default function RequirementDetail() {
       `📋 *Title*: ${req?.title}\n` +
       `📍 *Location*: ${req?.city || "Pan India"}, ${req?.state || ""}\n` +
       `💰 *Budget*: ₹${Number(req?.maxBudget || 0).toLocaleString("en-IN")}\n` +
-      `🛡️ *Security*: 100% Escrow Protected by OmniBid\n\n` +
+      `🛡️ *Workflow*: Milestone-Linked BOQ & Payment Tracking on OmniBid\n\n` +
       `⚡ *Live Reverse Auction & L1 War Room*:\n${warRoomUrl}\n\n` +
       `💼 *Need Working Capital for this job? Instant loan up to ₹50L*:\n${affiliateUrl}`
     );
@@ -927,18 +941,24 @@ export default function RequirementDetail() {
                   <span className="text-[11px] text-muted-foreground">{l1Bid.providerName}</span>
                 </div>
 
-                {/* Dynamic financial breakdown */}
+                {/* Dynamic financial breakdown (canonical buyer-side fee + contractor TDS) */}
                 <div className="text-xs space-y-1 bg-background/80 p-2.5 rounded-lg border border-border">
                   <div className="flex justify-between text-muted-foreground">
                     <span>Gross Bid:</span>
                     <span className="font-medium text-foreground">₹{l1Gross.toLocaleString("en-IN")}</span>
                   </div>
                   <div className="flex justify-between text-muted-foreground">
-                    <span>{t("platform_fee")}:</span>
-                    <span className="font-medium text-foreground">₹{l1Fee.toLocaleString("en-IN")}</span>
+                    <span>Buyer Facilitation Fee (2% + 18% GST):</span>
+                    <span className="font-medium text-foreground">
+                      +₹{(l1Fee + l1FeeGst).toLocaleString("en-IN")}
+                    </span>
                   </div>
                   <div className="flex justify-between text-muted-foreground">
-                    <span>{t("tds_deduction")} {l1Gross > 30000 ? "(1% / 2%)" : "(Exempt)"}:</span>
+                    <span>Estimated Buyer Order Total:</span>
+                    <span className="font-semibold text-foreground">₹{l1BuyerTotal.toLocaleString("en-IN")}</span>
+                  </div>
+                  <div className="flex justify-between text-muted-foreground">
+                    <span>{t("tds_deduction")} ({(l1Breakdown.tds.tdsRate * 100).toFixed(0)}%):</span>
                     <span className="font-medium text-amber-600 dark:text-amber-400">
                       -₹{l1Tds.toLocaleString("en-IN")}
                     </span>
@@ -1116,15 +1136,33 @@ export default function RequirementDetail() {
               </a>
             </div>
 
-            {/* Live War Room Ticker Link */}
-            <Button
-              variant="outline"
-              className="w-full mt-2 border-red-300 text-red-600 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/20"
-              onClick={() => setLocation(`/auction/${id}`)}
-            >
-              <Flame className={`h-4 w-4 mr-1.5 text-red-500 ${isAuctionOpen ? "animate-pulse" : ""}`} />
-              {isBiddingEnded ? "View Closed Auction War Room" : "Open Live Reverse Auction War Room"}
-            </Button>
+            {/* Live War Room & Quote Comparison Matrix Links */}
+            <div className="flex flex-col sm:flex-row gap-2 mt-2">
+              <Button
+                variant="outline"
+                className="flex-1 border-red-300 text-red-600 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/20 whitespace-nowrap"
+                onClick={() => setLocation(`/auction/${id}`)}
+              >
+                <Flame className={`h-4 w-4 mr-1.5 text-red-500 ${isAuctionOpen ? "animate-pulse" : ""}`} />
+                {isBiddingEnded ? "View Closed Auction War Room" : "Open Live Reverse Auction War Room"}
+              </Button>
+              {req.bids.length > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="sm:w-auto border-primary/40 text-primary hover:bg-primary/5 whitespace-nowrap shrink-0"
+                  onClick={() => {
+                    document
+                      .getElementById("quote-comparison-matrix")
+                      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }}
+                  data-testid="button-jump-quote-matrix"
+                >
+                  <Table2 className="h-4 w-4 mr-1.5" />
+                  Quote Comparison Matrix ({req.bids.length})
+                </Button>
+              )}
+            </div>
 
             {!user && isAuctionOpen && (
               <Button className="w-full mt-3" onClick={() => setLocation("/login")} data-testid="button-login-to-bid">
@@ -1258,13 +1296,17 @@ export default function RequirementDetail() {
           />
         )}
 
-        {/* Structured BOQ Comparative Statement (CS) Matrix */}
+        {/* Structured BOQ & Supplier Quote Comparison Matrix */}
         <BoqComparativeMatrix
           requirementTitle={req.title}
           customData={req.customData}
           bids={req.bids}
+          maxBudget={req.maxBudget}
           isTwoEnvelope={isTwoEnvelope}
           isOwner={isOwner}
+          canAward={isOwner && req.status === "open"}
+          isAccepting={acceptBidMutation.isPending}
+          onAcceptBid={handleAcceptBid}
         />
 
         {/* Milestone Proof & Buyer Sign-Off Checklist */}
@@ -1684,29 +1726,36 @@ export default function RequirementDetail() {
                   <div className="flex justify-between text-muted-foreground">
                     <span>Gross Contract Value:</span>
                     <span className="font-bold text-foreground tabular-nums">
-                      ₹{l1Breakdown.grossAmountInr.toLocaleString("en-IN")}
+                      ₹{l1Gross.toLocaleString("en-IN")}
                     </span>
                   </div>
 
                   <div className="flex justify-between text-muted-foreground">
-                    <span>Platform Service Fee (2% Indicative):</span>
+                    <span>Buyer Facilitation Fee (2% + 18% GST):</span>
                     <span className="font-semibold text-foreground tabular-nums">
-                      ₹{l1Breakdown.platformFeeInr.toLocaleString("en-IN")}
+                      +₹{(l1Fee + l1FeeGst).toLocaleString("en-IN")}
+                    </span>
+                  </div>
+
+                  <div className="flex justify-between text-muted-foreground">
+                    <span>Estimated Buyer Order Total:</span>
+                    <span className="font-semibold text-foreground tabular-nums">
+                      ₹{l1BuyerTotal.toLocaleString("en-IN")}
                     </span>
                   </div>
 
                   <div className="flex justify-between text-muted-foreground">
                     <span>
-                      Section 194C TDS Estimate {l1Breakdown.tdsRate > 0 ? `(${l1Breakdown.tdsRate * 100}%)` : "(Below ₹30,000 single-payment threshold)"}:
+                      Section 194C TDS Estimate {l1Breakdown.tds.tdsRate > 0 ? `(${(l1Breakdown.tds.tdsRate * 100).toFixed(0)}%)` : "(Below ₹30,000 single-payment threshold)"}:
                     </span>
                     <span className="font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
-                      -₹{l1Breakdown.tdsInr.toLocaleString("en-IN")}
+                      -₹{l1Tds.toLocaleString("en-IN")}
                     </span>
                   </div>
 
                   <div className="border-t border-border pt-2 flex justify-between font-bold text-sm text-emerald-600 dark:text-emerald-400 tabular-nums">
-                    <span>Indicative Net Disbursement:</span>
-                    <span>₹{l1Breakdown.netSettlementInr.toLocaleString("en-IN")}</span>
+                    <span>Indicative Net Contractor Payout:</span>
+                    <span>₹{l1Net.toLocaleString("en-IN")}</span>
                   </div>
                 </div>
               </div>
@@ -1718,7 +1767,35 @@ export default function RequirementDetail() {
               type="button"
               variant="outline"
               className="text-xs h-9 border-primary/40 text-primary hover:bg-primary/5 flex items-center gap-1.5"
-              onClick={() => window.open(`/api/auctions/${id}/purchase-order`, "_blank")}
+              onClick={async () => {
+                if (!id) return;
+                try {
+                  const token = localStorage.getItem("omnibid_token");
+                  const res = await fetch(`/api/auctions/${id}/purchase-order`, {
+                    headers: token ? { Authorization: `Bearer ${token}` } : {},
+                  });
+                  if (!res.ok) {
+                    const errBody = await res.json().catch(() => ({}));
+                    throw new Error(errBody.error || `Failed to fetch draft PO (${res.status})`);
+                  }
+                  const html = await res.text();
+                  const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+                  const url = URL.createObjectURL(blob);
+                  const anchor = document.createElement("a");
+                  anchor.href = url;
+                  anchor.download = `OmniBid_Draft_PO_${id.slice(0, 8)}.html`;
+                  document.body.appendChild(anchor);
+                  anchor.click();
+                  anchor.remove();
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                } catch (err) {
+                  toast({
+                    title: "Draft PO download failed",
+                    description: err instanceof Error ? err.message : "Sign in as buyer or winning provider to download the draft PO.",
+                    variant: "destructive",
+                  });
+                }
+              }}
               data-testid="button-download-po-modal"
             >
               <FileText className="h-4 w-4" />

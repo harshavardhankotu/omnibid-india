@@ -1037,13 +1037,11 @@ function evalCondition(cond: any, row: Record<string, any>, colMap: Record<strin
     const chunks = cond.queryChunks;
     if (!Array.isArray(chunks)) return true;
 
-    // Check if top-level is an AND / OR group
     const stringText = chunks
       .filter((c: any) => c && Array.isArray(c.value))
-      .map((c: any) => c.value.join(""))
+      .map((c: any) => c.value.join("").toLowerCase())
       .join("|");
 
-    // Extract nested SQL chunks for AND / OR
     const nestedSqls = chunks.filter((c: any) => c && Array.isArray(c.queryChunks));
     if (nestedSqls.length > 0) {
       if (stringText.includes(" or ")) {
@@ -1057,22 +1055,36 @@ function evalCondition(cond: any, row: Record<string, any>, colMap: Record<strin
       }
     }
 
-    // Simple binary comparison: [StringChunk(""), Column, StringChunk(" = "), Param(val), StringChunk("")]
-    const colChunk = chunks.find((c: any) => c && typeof c.name === "string" && "table" in c);
-    const paramChunk = chunks.find((c: any) => c && "value" in c && !Array.isArray(c.value) && "encoder" in c);
-    const opChunk = chunks.find(
-      (c: any) =>
-        c &&
-        Array.isArray(c.value) &&
-        c.value.some((s: string) => s.trim().length > 0)
-    );
+    const flatChunks = chunks.flatMap((c: any) => (Array.isArray(c) ? c : [c]));
+    const colChunk = flatChunks.find((c: any) => c && typeof c.name === "string" && "table" in c);
+    const paramChunks = flatChunks.filter((c: any) => c && "value" in c && !Array.isArray(c.value) && "encoder" in c);
+    const opStr = flatChunks
+      .filter((c: any) => c && Array.isArray(c.value))
+      .map((c: any) => c.value.join(""))
+      .join(" ")
+      .toLowerCase();
 
     if (colChunk) {
       const sqlCol = colChunk.name;
       const jsKey = colMap[sqlCol] || sqlCol;
       const rowVal = row[jsKey] !== undefined ? row[jsKey] : row[sqlCol];
-      const opStr = opChunk ? opChunk.value.join("").toLowerCase() : "";
 
+      if (opStr.includes("is not null")) {
+        return rowVal !== null && rowVal !== undefined;
+      }
+      if (opStr.includes("is null")) {
+        return rowVal === null || rowVal === undefined;
+      }
+      if (opStr.includes("not in") && paramChunks.length > 0) {
+        const list = paramChunks.flatMap((p: any) => (Array.isArray(p.value) ? p.value : [p.value]));
+        return !list.some((v: any) => String(v) === String(rowVal));
+      }
+      if (opStr.includes(" in ") && paramChunks.length > 0) {
+        const list = paramChunks.flatMap((p: any) => (Array.isArray(p.value) ? p.value : [p.value]));
+        return list.some((v: any) => String(v) === String(rowVal));
+      }
+
+      const paramChunk = paramChunks[0];
       if (paramChunk) {
         const targetVal = paramChunk.value;
         if (opStr.includes("ilike") || opStr.includes("like")) {
@@ -1080,13 +1092,19 @@ function evalCondition(cond: any, row: Record<string, any>, colMap: Record<strin
           return String(rowVal ?? "").toLowerCase().includes(pattern);
         }
         if (opStr.includes("<>") || opStr.includes("!=")) {
-          return rowVal !== targetVal;
+          return String(rowVal) !== String(targetVal);
         }
         if (opStr.includes(">=")) {
           return rowVal >= targetVal;
         }
         if (opStr.includes("<=")) {
           return rowVal <= targetVal;
+        }
+        if (opStr.includes(">")) {
+          return rowVal > targetVal;
+        }
+        if (opStr.includes("<")) {
+          return rowVal < targetVal;
         }
         if (opStr.includes("=")) {
           return String(rowVal) === String(targetVal);
@@ -1097,6 +1115,55 @@ function evalCondition(cond: any, row: Record<string, any>, colMap: Record<strin
     return true;
   }
   return true;
+}
+
+function findUniqueConflict(tableName: string, rows: any[], candidate: Record<string, any>): string | null {
+  if (rows.some((r) => r.id !== undefined && candidate.id !== undefined && r.id === candidate.id)) {
+    return `duplicate key value violates unique constraint "${tableName}_pkey"`;
+  }
+  if (tableName === "milestone_payouts") {
+    if (candidate.idempotency_key && rows.some((r) => r.idempotency_key === candidate.idempotency_key)) {
+      return `duplicate key value violates unique constraint "milestone_payouts_idempotency_key_unique"`;
+    }
+    if (
+      candidate.escrow_id != null &&
+      rows.some(
+        (r) =>
+          r.escrow_id != null &&
+          r.escrow_id === candidate.escrow_id &&
+          Number(r.milestone_number) === Number(candidate.milestone_number)
+      )
+    ) {
+      return `duplicate key value violates unique constraint "uq_milestone_payouts_escrow_milestone"`;
+    }
+    if (
+      candidate.payment_id != null &&
+      rows.some(
+        (r) =>
+          r.payment_id != null &&
+          r.payment_id === candidate.payment_id &&
+          Number(r.milestone_number) === Number(candidate.milestone_number)
+      )
+    ) {
+      return `duplicate key value violates unique constraint "uq_milestone_payouts_payment_milestone"`;
+    }
+  }
+  if (tableName === "ledger_entries") {
+    if (candidate.idempotency_key && rows.some((r) => r.idempotency_key === candidate.idempotency_key)) {
+      return `duplicate key value violates unique constraint "ledger_entries_idempotency_key_unique"`;
+    }
+  }
+  if (tableName === "escrow_payments") {
+    if (candidate.razorpay_order_id && rows.some((r) => r.razorpay_order_id === candidate.razorpay_order_id)) {
+      return `duplicate key value violates unique constraint "escrow_payments_razorpay_order_id_unique"`;
+    }
+  }
+  if (tableName === "invoice_sequences") {
+    if (candidate.financial_year && rows.some((r) => r.financial_year === candidate.financial_year)) {
+      return `duplicate key value violates unique constraint "invoice_sequences_financial_year_unique"`;
+    }
+  }
+  return null;
 }
 
 function isAggregateProjection(projection: any): boolean {
@@ -1161,7 +1228,7 @@ function makeChainableQuery(executor: () => Promise<any>) {
     values: (v: any) => chain._setValues(v),
     set: (v: any) => chain._setValues(v),
     returning: () => chain,
-    onConflictDoNothing: () => chain,
+    onConflictDoNothing: () => (chain._setIgnoreConflict ? chain._setIgnoreConflict(true) : chain),
     onConflictDoUpdate: () => chain,
     then: (onFulfilled: any, onRejected: any) => executor().then(onFulfilled, onRejected),
     catch: (onRejected: any) => executor().catch(onRejected),
@@ -1205,7 +1272,7 @@ export function createMockDb() {
             const usersRows = getStore().get("users") || [];
             return filtered.map((r) => {
               const out: Record<string, any> = {};
-              for (const [k, v] of Object.entries(projection)) {
+              for (const [k] of Object.entries(projection)) {
                 if (k === "provider" || k === "user" || k === "buyer") {
                   const uid = r.providerId ?? r.provider_id ?? r.buyerId ?? r.buyer_id ?? r.userId;
                   out[k] = usersRows.find((u) => u.id === uid) || usersRows[0] || null;
@@ -1231,7 +1298,14 @@ export function createMockDb() {
 
     insert(targetTable: any) {
       let vals: any = null;
+      let ignoreConflict = false;
       const exec = async () => {
+        let tableName = "unknown";
+        try {
+          tableName = typeof targetTable === "string" ? targetTable : getTableName(targetTable);
+        } catch {
+          tableName = "unknown";
+        }
         const rows = getTableStore(targetTable);
         const list = Array.isArray(vals) ? vals : [vals];
         const inserted: any[] = [];
@@ -1241,6 +1315,8 @@ export function createMockDb() {
             id: item.id || crypto.randomUUID(),
             createdAt: item.createdAt || new Date(),
             created_at: item.created_at || new Date(),
+            updatedAt: item.updatedAt || new Date(),
+            updated_at: item.updated_at || new Date(),
             status: item.status || "open",
             trustScore: item.trustScore ?? 50,
             isVerified: item.isVerified ?? false,
@@ -1253,11 +1329,19 @@ export function createMockDb() {
             isRecurring: item.isRecurring ?? false,
             depositPaid: item.depositPaid ?? false,
             isHighlighted: item.isHighlighted ?? false,
+            sealedRevealed: item.sealedRevealed ?? false,
             ...item,
           };
-          if (!rows.some((r) => r.id === record.id)) {
-            rows.unshift(record);
+          const conflict = findUniqueConflict(tableName, rows, record);
+          if (conflict) {
+            if (ignoreConflict) {
+              continue;
+            }
+            const err: any = new Error(conflict);
+            err.code = "23505";
+            throw err;
           }
+          rows.unshift(record);
           inserted.push(record);
         }
         return inserted;
@@ -1265,6 +1349,7 @@ export function createMockDb() {
 
       const q = makeChainableQuery(exec);
       q._setValues = (v: any) => { vals = v; return q; };
+      q._setIgnoreConflict = (flag: boolean) => { ignoreConflict = flag; return q; };
       return q;
     },
 
@@ -1280,7 +1365,7 @@ export function createMockDb() {
         for (const r of matched) {
           Object.assign(r, vals);
         }
-        return matched.length ? matched : [{ ...vals }];
+        return matched;
       };
 
       const q = makeChainableQuery(exec);
@@ -1309,7 +1394,7 @@ export function createMockDb() {
       return q;
     },
 
-    execute: async () => ({ rows: [] }),
+    execute: async () => ({ rows: [{ "?column?": 1 }] }),
     transaction: async (fn: (tx: any) => Promise<any>) => fn(dbApi),
     query: new Proxy(
       {},

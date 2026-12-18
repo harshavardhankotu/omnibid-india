@@ -15,6 +15,14 @@ if (!fs.existsSync(clientIndex) || !fs.existsSync(serverEntry)) {
   execSync("npm run build", { cwd: rootDir, stdio: "inherit" });
 }
 
+if (!process.env.NODE_ENV) {
+  process.env.NODE_ENV = "development";
+}
+
+if (process.env.NODE_ENV !== "production" && !process.env.ALLOW_MOCK_DB) {
+  process.env.ALLOW_MOCK_DB = "true";
+}
+
 if (!process.env.PORT || process.env.PORT === "8080") {
   process.env.PORT = "3000";
 }

@@ -1,7 +1,18 @@
 /**
- * GSTIN Validation & Section 194C TDS Calculation Utilities for OmniBid India
- * Compliant with Indian GST Standards and Income Tax Act 1961 (Section 194C / Form 16A)
+ * Canonical GSTIN Validation, Jurisdiction Place-of-Supply, Section 194C/194J TDS
+ * & Integer-Paise Escrow Breakdown Engine for OmniBid India.
+ *
+ * SAFETY & COMPLIANCE NOTICE:
+ * - All monetary math strictly uses integer paise (1 INR = 100 paise) with
+ *   deterministic BigInt half-up rounding to prevent floating-point drift.
+ * - Statutory rates, thresholds, Sec 206AA fallbacks, and SAC classifications are
+ *   estimation defaults (NEEDS PROFESSIONAL REVIEW by a qualified Indian CA before
+ *   live statutory GST/TDS filings).
  */
+
+export const TAX_RULE_VERSION = "IN-FY2026-27-v1";
+export const TAX_PROFESSIONAL_REVIEW_DISCLAIMER =
+  "Estimated GST (CGST/SGST/UTGST/IGST) and Income Tax TDS (Sec 194C/194J/206AA) figures only — NEEDS PROFESSIONAL REVIEW by a qualified Chartered Accountant prior to statutory filing.";
 
 export const GSTIN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -48,6 +59,9 @@ export const GSTIN_STATE_CODES: Record<string, string> = {
   "99": "Centre Jurisdiction",
 };
 
+/** Union Territories without Legislature use CGST + UTGST instead of CGST + SGST */
+export const UT_WITHOUT_LEGISLATURE_CODES = new Set(["04", "25", "26", "31", "35", "38", "97"]);
+
 export const PAN_ENTITY_TYPES: Record<string, string> = {
   P: "Individual / Proprietor / HUF",
   C: "Company",
@@ -60,6 +74,128 @@ export const PAN_ENTITY_TYPES: Record<string, string> = {
   J: "Artificial Juridical Person",
   G: "Government Entity",
 };
+
+export interface TaxRulesConfig {
+  ruleVersion: string;
+  platformFeeBps: number; // default 200 (2.00%)
+  platformGstRateBps: number; // default 1800 (18.00% on SAC 998599)
+  defaultContractGstRateBps: number; // default 1800 (18.00%)
+  logisticsGstRateBps: number; // default 500 (5.00% GTA)
+  tdsSingleContractThresholdPaise: number; // default 3_000_000 (₹30,000)
+  tds194CIndividualBps: number; // default 100 (1.00%)
+  tds194CCompanyBps: number; // default 200 (2.00%)
+  tds194JTechBps: number; // default 200 (2.00%)
+  tds194JProfBps: number; // default 1000 (10.00%)
+  tds206AANoPanBps: number; // default 2000 (20.00%)
+}
+
+export const DEFAULT_TAX_RULES_CONFIG: TaxRulesConfig = {
+  ruleVersion: TAX_RULE_VERSION,
+  platformFeeBps: 200,
+  platformGstRateBps: 1800,
+  defaultContractGstRateBps: 1800,
+  logisticsGstRateBps: 500,
+  tdsSingleContractThresholdPaise: 3_000_000,
+  tds194CIndividualBps: 100,
+  tds194CCompanyBps: 200,
+  tds194JTechBps: 200,
+  tds194JProfBps: 1000,
+  tds206AANoPanBps: 2000,
+};
+
+export function rupeesToPaise(amountInr: number): number {
+  if (!Number.isFinite(amountInr) || amountInr <= 0) return 0;
+  return Math.round(amountInr * 100);
+}
+
+export function paiseToRupees(paise: number): number {
+  return Math.trunc(paise) / 100;
+}
+
+export function applyBasisPointsPaise(amountPaise: number, basisPoints: number): number {
+  const safePaise = Math.max(0, Math.trunc(amountPaise));
+  const safeBps = Math.max(0, Math.trunc(basisPoints));
+  if (safePaise === 0 || safeBps === 0) return 0;
+  const rounded = (BigInt(safePaise) * BigInt(safeBps) + 5000n) / 10000n;
+  return Number(rounded);
+}
+
+export function normalizeGstStateCode(code: string | undefined | null, fallback = "29"): string {
+  const clean = (code || "").trim();
+  if (clean === "25") return "26"; // Legacy Daman & Diu merged into 26
+  if (clean === "28") return "37"; // Legacy Andhra Pradesh -> 37
+  return GSTIN_STATE_CODES[clean] ? clean : fallback;
+}
+
+export type GstSupplyType = "intra_state" | "intra_ut" | "inter_state";
+export type GstTaxType = "CGST_SGST" | "CGST_UTGST" | "IGST";
+
+export interface UnifiedGstSplit {
+  supplyType: GstSupplyType;
+  taxType: GstTaxType;
+  isInterState: boolean;
+  isUtgst: boolean;
+  rateBps: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  utgstPaise: number;
+  igstPaise: number;
+  totalGstPaise: number;
+}
+
+/**
+ * Computes exact integer-paise GST split preserving:
+ * cgstPaise + sgstPaise + utgstPaise + igstPaise === totalGstPaise
+ */
+export function calculateGstSplitPaise(params: {
+  baseAmountPaise: number;
+  supplierStateCode?: string | null;
+  recipientStateCode?: string | null;
+  forceInterState?: boolean;
+  rateBps?: number;
+}): UnifiedGstSplit {
+  const rateBps = Math.max(0, Math.trunc(params.rateBps ?? DEFAULT_TAX_RULES_CONFIG.defaultContractGstRateBps));
+  const supplierCode = normalizeGstStateCode(params.supplierStateCode, "29");
+  const recipientCode = normalizeGstStateCode(params.recipientStateCode, supplierCode);
+  const isInterState =
+    typeof params.forceInterState === "boolean"
+      ? params.forceInterState
+      : supplierCode !== recipientCode;
+
+  const totalGstPaise = applyBasisPointsPaise(params.baseAmountPaise, rateBps);
+
+  if (isInterState) {
+    return {
+      supplyType: "inter_state",
+      taxType: "IGST",
+      isInterState: true,
+      isUtgst: false,
+      rateBps,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      utgstPaise: 0,
+      igstPaise: totalGstPaise,
+      totalGstPaise,
+    };
+  }
+
+  const cgstPaise = Math.floor(totalGstPaise / 2);
+  const remainderHalfPaise = totalGstPaise - cgstPaise;
+  const isUtgst = UT_WITHOUT_LEGISLATURE_CODES.has(supplierCode);
+
+  return {
+    supplyType: isUtgst ? "intra_ut" : "intra_state",
+    taxType: isUtgst ? "CGST_UTGST" : "CGST_SGST",
+    isInterState: false,
+    isUtgst,
+    rateBps,
+    cgstPaise,
+    sgstPaise: isUtgst ? 0 : remainderHalfPaise,
+    utgstPaise: isUtgst ? remainderHalfPaise : 0,
+    igstPaise: 0,
+    totalGstPaise,
+  };
+}
 
 /**
  * Computes the 15th checksum character using standard GSTN Mod-36 algorithm.
@@ -88,9 +224,6 @@ export function calculateGstinChecksum(first14Chars: string): string {
   return GSTIN_CHARS[checkCodePoint];
 }
 
-/**
- * Secondary checksum calculator using right-to-left weighting factor (ISO/IEC 7064 variant)
- */
 export function calculateGstinChecksumAlt(first14Chars: string): string {
   const clean = first14Chars.toUpperCase();
   let sum = 0;
@@ -118,10 +251,6 @@ export interface GstinValidationResult {
   error?: string;
 }
 
-/**
- * Validates a 15-digit GSTIN according to Indian GST standards.
- * Verifies format, state code, PAN structure, and Mod-36 checksum.
- */
 export function validateGSTIN(rawGstin: string): GstinValidationResult {
   if (!rawGstin || typeof rawGstin !== "string") {
     return { isValid: false, tdsRate: 0.02, error: "GSTIN is required" };
@@ -137,13 +266,13 @@ export function validateGSTIN(rawGstin: string): GstinValidationResult {
     };
   }
 
-  // Basic regex check: 2 digits + 5 letters + 4 digits + 1 letter + 1 char + Z + 1 char
   const gstinRegex = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
   if (!gstinRegex.test(gstin)) {
     return {
       isValid: false,
       tdsRate: 0.02,
-      error: "GSTIN format is invalid (expected 2-digit state code, 10-char PAN, 1-char entity, 'Z', 1-char checksum)",
+      error:
+        "GSTIN format is invalid (expected 2-digit state code, 10-char PAN, 1-char entity, 'Z', 1-char checksum)",
     };
   }
 
@@ -157,7 +286,6 @@ export function validateGSTIN(rawGstin: string): GstinValidationResult {
     };
   }
 
-  // Extract embedded 10-char PAN (chars 3 to 12 -> slice(2, 12))
   const pan = gstin.substring(2, 12);
   const fourthChar = pan.charAt(3);
   const entityType = PAN_ENTITY_TYPES[fourthChar] || "Other Legal Entity";
@@ -165,13 +293,11 @@ export function validateGSTIN(rawGstin: string): GstinValidationResult {
   const entityCategory: "individual" | "company" | "other" = isIndividual
     ? "individual"
     : fourthChar === "C" || fourthChar === "F"
-    ? "company"
-    : "other";
+      ? "company"
+      : "other";
 
-  // Section 194C: 1% for Individual/HUF, 2% for Company/LLP/Others
   const tdsRate = isIndividual ? 0.01 : 0.02;
 
-  // Validate Mod-36 checksum
   const expectedCheck1 = calculateGstinChecksum(gstin.substring(0, 14));
   const expectedCheck2 = calculateGstinChecksumAlt(gstin.substring(0, 14));
   const actualCheck = gstin.charAt(14);
@@ -202,14 +328,12 @@ export function validateGSTIN(rawGstin: string): GstinValidationResult {
   };
 }
 
-/**
- * Validates a 10-character PAN number and determines Section 194C TDS rate.
- */
 export function validatePAN(rawPan: string): {
   isValid: boolean;
   pan?: string;
   fourthChar?: string;
   entityType?: string;
+  entityCategory?: "individual" | "company" | "other";
   tdsRate: number;
   error?: string;
 } {
@@ -226,6 +350,11 @@ export function validatePAN(rawPan: string): {
   const fourthChar = pan.charAt(3);
   const entityType = PAN_ENTITY_TYPES[fourthChar] || "Other Entity";
   const isIndividual = fourthChar === "P" || fourthChar === "H";
+  const entityCategory: "individual" | "company" | "other" = isIndividual
+    ? "individual"
+    : fourthChar === "C" || fourthChar === "F"
+      ? "company"
+      : "other";
   const tdsRate = isIndividual ? 0.01 : 0.02;
 
   return {
@@ -233,13 +362,241 @@ export function validatePAN(rawPan: string): {
     pan,
     fourthChar,
     entityType,
+    entityCategory,
     tdsRate,
+  };
+}
+
+export interface UnifiedTdsInput {
+  bidAmountInr: number;
+  sector?: string | null;
+  vendorEntityType?: string | null;
+  gstinOrPan?: string | null;
+  hasValidPan?: boolean; // explicit Sec 206AA signal if caller explicitly knows PAN is missing/inoperative
+  exceedsAnnualAggregateThreshold?: boolean;
+  taxRules?: Partial<TaxRulesConfig>;
+}
+
+export interface UnifiedTdsResult {
+  section: "194C" | "194J";
+  tdsRateBps: number;
+  tdsRate: number;
+  tdsPaise: number;
+  tdsAmountInr: number;
+  exemptByThreshold: boolean;
+  applied206AA: boolean;
+  entityCategory: "individual" | "company" | "other";
+  rationale: string;
+}
+
+/**
+ * Single authoritative TDS calculation in integer paise.
+ */
+export function calculateUnifiedTds(input: UnifiedTdsInput): UnifiedTdsResult {
+  const cfg: TaxRulesConfig = { ...DEFAULT_TAX_RULES_CONFIG, ...(input.taxRules || {}) };
+  const bidPaise = rupeesToPaise(input.bidAmountInr);
+  const normalizedSector = (input.sector || "Construction").toLowerCase();
+
+  let entityCategory: "individual" | "company" | "other" =
+    input.vendorEntityType === "individual" || input.vendorEntityType === "huf"
+      ? "individual"
+      : input.vendorEntityType === "company" || input.vendorEntityType === "llp"
+        ? "company"
+        : "company";
+
+  let panDetected = false;
+  if (input.gstinOrPan && typeof input.gstinOrPan === "string") {
+    const clean = input.gstinOrPan.trim().toUpperCase();
+    if (clean.length === 15) {
+      const g = validateGSTIN(clean);
+      if (g.entityCategory) entityCategory = g.entityCategory;
+      if (g.isValid && g.pan) panDetected = true;
+    } else if (clean.length === 10) {
+      const p = validatePAN(clean);
+      if (p.entityCategory) entityCategory = p.entityCategory;
+      if (p.isValid) panDetected = true;
+    }
+  }
+
+  const isConstruction =
+    normalizedSector.includes("construct") ||
+    normalizedSector.includes("civil") ||
+    normalizedSector.includes("infra") ||
+    normalizedSector.includes("logistics") ||
+    normalizedSector.includes("transport");
+  const isLegalOrProf = normalizedSector.includes("legal") || normalizedSector.includes("audit") || normalizedSector.includes("consult");
+  const section: "194C" | "194J" = isConstruction ? "194C" : "194J";
+
+  const belowThreshold =
+    bidPaise <= cfg.tdsSingleContractThresholdPaise && !input.exceedsAnnualAggregateThreshold;
+  if (belowThreshold) {
+    return {
+      section,
+      tdsRateBps: 0,
+      tdsRate: 0,
+      tdsPaise: 0,
+      tdsAmountInr: 0,
+      exemptByThreshold: true,
+      applied206AA: false,
+      entityCategory,
+      rationale: "Single contract ≤ ₹30,000 and FY aggregate not exceeded: 0% TDS.",
+    };
+  }
+
+  // Only enforce 20% Sec 206AA when caller explicitly passes hasValidPan === false
+  if (input.hasValidPan === false && !panDetected) {
+    const tdsPaise = applyBasisPointsPaise(bidPaise, cfg.tds206AANoPanBps);
+    return {
+      section,
+      tdsRateBps: cfg.tds206AANoPanBps,
+      tdsRate: cfg.tds206AANoPanBps / 10000,
+      tdsPaise,
+      tdsAmountInr: tdsPaise / 100,
+      exemptByThreshold: false,
+      applied206AA: true,
+      entityCategory,
+      rationale: "PAN missing or invalid: 20% higher TDS applied under Section 206AA (NEEDS PROFESSIONAL REVIEW).",
+    };
+  }
+
+  let rateBps: number;
+  let rationale: string;
+  if (section === "194C") {
+    rateBps = entityCategory === "individual" ? cfg.tds194CIndividualBps : cfg.tds194CCompanyBps;
+    rationale =
+      entityCategory === "individual"
+        ? "1% TDS under Section 194C for Individual/HUF contractor."
+        : "2% TDS under Section 194C for Company/LLP/Other entity.";
+  } else if (isLegalOrProf) {
+    rateBps = cfg.tds194JProfBps;
+    rationale = "10% TDS under Section 194J(b) for legal/professional consultancy.";
+  } else {
+    rateBps = cfg.tds194JTechBps;
+    rationale = "2% TDS under Section 194J(a) for technical/IT services.";
+  }
+
+  const tdsPaise = applyBasisPointsPaise(bidPaise, rateBps);
+  return {
+    section,
+    tdsRateBps: rateBps,
+    tdsRate: rateBps / 10000,
+    tdsPaise,
+    tdsAmountInr: tdsPaise / 100,
+    exemptByThreshold: false,
+    applied206AA: false,
+    entityCategory,
+    rationale,
+  };
+}
+
+export interface UnifiedEscrowCalculationInput {
+  bidAmountInr: number;
+  sector?: string | null;
+  vendorEntityType?: string | null;
+  providerGstinOrPan?: string | null;
+  buyerStateCode?: string | null;
+  providerStateCode?: string | null;
+  platformStateCode?: string | null;
+  hasValidPan?: boolean;
+  exceedsAnnualAggregateThreshold?: boolean;
+  includePlatformGstInBuyerPayable?: boolean;
+  taxRules?: Partial<TaxRulesConfig>;
+}
+
+export interface UnifiedEscrowCalculationResult {
+  taxRuleVersion: string;
+  bidPaise: number;
+  platformFeeBps: number;
+  platformFeePaise: number;
+  platformFeeGst: UnifiedGstSplit;
+  worksContractGstEstimate: UnifiedGstSplit;
+  tds: UnifiedTdsResult;
+  buyerEscrowTotalPaise: number;
+  buyerOrderAmountWithoutFeeGstPaise: number;
+  netProviderPayoutPaise: number;
+  isEstimate: boolean;
+  taxDisclaimer: string;
+}
+
+/**
+ * Computes complete unified integer-paise escrow, GST, and TDS breakdown across the platform.
+ */
+export function calculateUnifiedTaxAndEscrow(
+  input: UnifiedEscrowCalculationInput
+): UnifiedEscrowCalculationResult {
+  const cfg: TaxRulesConfig = { ...DEFAULT_TAX_RULES_CONFIG, ...(input.taxRules || {}) };
+  const bidPaise = rupeesToPaise(input.bidAmountInr);
+
+  // Extract state code from GSTIN if caller supplied one and omitted providerStateCode
+  let resolvedProviderState = input.providerStateCode || undefined;
+  if (!resolvedProviderState && input.providerGstinOrPan && input.providerGstinOrPan.trim().length === 15) {
+    const parsed = validateGSTIN(input.providerGstinOrPan);
+    if (parsed.stateCode) resolvedProviderState = parsed.stateCode;
+  }
+
+  const platformStateCode = normalizeGstStateCode(input.platformStateCode, "36"); // Default platform jurisdiction Telangana (36)
+  const buyerStateCode = normalizeGstStateCode(input.buyerStateCode, "36");
+  const providerStateCode = normalizeGstStateCode(resolvedProviderState, buyerStateCode);
+
+  const platformFeePaise = applyBasisPointsPaise(bidPaise, cfg.platformFeeBps);
+  const platformFeeGst = calculateGstSplitPaise({
+    baseAmountPaise: platformFeePaise,
+    supplierStateCode: platformStateCode,
+    recipientStateCode: buyerStateCode,
+    rateBps: cfg.platformGstRateBps,
+  });
+
+  const normalizedSector = (input.sector || "Construction").toLowerCase();
+  const contractGstBps = normalizedSector.includes("logistics")
+    ? cfg.logisticsGstRateBps
+    : cfg.defaultContractGstRateBps;
+
+  const worksContractGstEstimate = calculateGstSplitPaise({
+    baseAmountPaise: bidPaise,
+    supplierStateCode: providerStateCode,
+    recipientStateCode: buyerStateCode,
+    rateBps: contractGstBps,
+  });
+
+  const tds = calculateUnifiedTds({
+    bidAmountInr: bidPaise / 100,
+    sector: input.sector,
+    vendorEntityType: input.vendorEntityType,
+    gstinOrPan: input.providerGstinOrPan,
+    hasValidPan: input.hasValidPan,
+    exceedsAnnualAggregateThreshold: input.exceedsAnnualAggregateThreshold,
+    taxRules: cfg,
+  });
+
+  const buyerOrderAmountWithoutFeeGstPaise = bidPaise + platformFeePaise;
+  const buyerEscrowTotalPaise =
+    input.includePlatformGstInBuyerPayable === false
+      ? buyerOrderAmountWithoutFeeGstPaise
+      : bidPaise + platformFeePaise + platformFeeGst.totalGstPaise;
+
+  const netProviderPayoutPaise = Math.max(0, bidPaise - tds.tdsPaise);
+
+  return {
+    taxRuleVersion: cfg.ruleVersion,
+    bidPaise,
+    platformFeeBps: cfg.platformFeeBps,
+    platformFeePaise,
+    platformFeeGst,
+    worksContractGstEstimate,
+    tds,
+    buyerEscrowTotalPaise,
+    buyerOrderAmountWithoutFeeGstPaise,
+    netProviderPayoutPaise,
+    isEstimate: true,
+    taxDisclaimer: TAX_PROFESSIONAL_REVIEW_DISCLAIMER,
   };
 }
 
 export interface EscrowBreakdownParams {
   grossAmountInr: number;
   gstinOrPan?: string | null;
+  sector?: string | null;
+  hasValidPan?: boolean;
 }
 
 export interface EscrowBreakdownResult {
@@ -256,21 +613,18 @@ export interface EscrowBreakdownResult {
 }
 
 /**
- * Calculates complete Indian procurement escrow breakdown:
- * - 2% Platform Fee (OmniBid India)
- * - Section 194C TDS (1% for Individual/HUF, 2% for Company/LLP)
- * - Exemption threshold: Gross amount <= ₹30,000 has 0% TDS
- * - Net Settlement = Gross - Platform Fee - TDS
+ * Legacy-compatible provider net settlement preview backed strictly by integer-paise math.
+ * Preserves contract: Net Settlement = Gross - Platform Fee - TDS.
  */
 export function calculateEscrowBreakdown(params: EscrowBreakdownParams): EscrowBreakdownResult {
-  const { grossAmountInr, gstinOrPan } = params;
-  const gross = Math.max(0, Number(grossAmountInr) || 0);
+  const { grossAmountInr, gstinOrPan, sector = "Construction", hasValidPan } = params;
+  const grossPaise = rupeesToPaise(grossAmountInr);
 
   let validGstin = false;
   let stateName = "Pan-India";
   let pan = "";
   let entityType = "Registered Contractor / Company";
-  let tdsRate = 0.02; // Default to 2% for corporate/unspecified
+  let entityCategory: "individual" | "company" | "other" = "company";
 
   if (gstinOrPan && typeof gstinOrPan === "string") {
     const cleanInput = gstinOrPan.trim().toUpperCase();
@@ -281,36 +635,39 @@ export function calculateEscrowBreakdown(params: EscrowBreakdownParams): EscrowB
       if (gstinResult.stateName) stateName = gstinResult.stateName;
       if (gstinResult.pan) pan = gstinResult.pan;
       if (gstinResult.entityType) entityType = gstinResult.entityType;
-      tdsRate = gstinResult.tdsRate;
+      if (gstinResult.entityCategory) entityCategory = gstinResult.entityCategory;
     } else if (cleanInput.length === 10) {
       const panResult = validatePAN(cleanInput);
       if (panResult.isValid) {
         pan = panResult.pan!;
         if (panResult.entityType) entityType = panResult.entityType;
-        tdsRate = panResult.tdsRate;
+        if (panResult.entityCategory) entityCategory = panResult.entityCategory;
       }
     }
   }
 
-  // Statutory exemption threshold under Section 194C: single contract <= ₹30,000 has 0% TDS
-  const isTdsExempt = gross <= 30000;
-  const effectiveTdsRate = isTdsExempt ? 0 : tdsRate;
+  const tdsRes = calculateUnifiedTds({
+    bidAmountInr: grossPaise / 100,
+    sector,
+    vendorEntityType: entityCategory === "individual" ? "individual" : "company",
+    gstinOrPan,
+    hasValidPan,
+  });
 
-  const platformFeeRate = 0.02; // 2% platform fee
-  const platformFeeInr = Math.round(gross * platformFeeRate * 100) / 100;
-  const tdsInr = isTdsExempt ? 0 : Math.round(gross * effectiveTdsRate * 100) / 100;
-  const netSettlementInr = Math.round((gross - platformFeeInr - tdsInr) * 100) / 100;
+  const platformFeeRate = DEFAULT_TAX_RULES_CONFIG.platformFeeBps / 10000;
+  const platformFeePaise = applyBasisPointsPaise(grossPaise, DEFAULT_TAX_RULES_CONFIG.platformFeeBps);
+  const netSettlementPaise = Math.max(0, grossPaise - platformFeePaise - tdsRes.tdsPaise);
 
   return {
     validGstin,
     stateName,
     pan,
     entityType,
-    tdsRate: effectiveTdsRate,
+    tdsRate: tdsRes.tdsRate,
     platformFeeRate,
-    grossAmountInr: gross,
-    platformFeeInr,
-    tdsInr,
-    netSettlementInr,
+    grossAmountInr: grossPaise / 100,
+    platformFeeInr: platformFeePaise / 100,
+    tdsInr: tdsRes.tdsAmountInr,
+    netSettlementInr: netSettlementPaise / 100,
   };
 }

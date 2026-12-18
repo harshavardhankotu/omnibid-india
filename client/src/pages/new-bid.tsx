@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { useParams, useLocation } from "wouter";
+import { useParams, useLocation, Link } from "wouter";
 import Layout from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,7 +20,7 @@ import {
   useGetMySubscription,
 } from "@omnibid/api-client-react";
 import { useAuth } from "@/lib/auth";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import {
   AlertTriangle,
@@ -91,6 +91,32 @@ export default function NewBid() {
 
   const isTwoEnvelope = req?.bidType === "two_envelope";
   const isAgencyProvider = user?.role === "agency_provider";
+  const isComplianceGatedRole = user?.role === "solo_provider" || user?.role === "agency_provider";
+
+  const { data: complianceVault, isLoading: isLoadingCompliance } = useQuery<{
+    aadhaarStatus?: string | null;
+  } | null>({
+    queryKey: ["compliance-my", user?.id],
+    enabled: Boolean(user && isComplianceGatedRole),
+    queryFn: async () => {
+      const token = localStorage.getItem("omnibid_token");
+      if (!token) return null;
+      const res = await fetch("/api/compliance/my", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return null;
+      return res.json();
+    },
+  });
+
+  const isComplianceVerified =
+    !isComplianceGatedRole ||
+    Boolean(user?.aadhaarVerified) ||
+    complianceVault?.aadhaarStatus === "verified";
+
+  const isRequirementExpired = Boolean(
+    req && (req.status !== "open" || new Date(req.auctionEndsAt).getTime() <= Date.now())
+  );
 
   const form = useForm<FormData>({
     resolver: zodResolver(schema),
@@ -212,8 +238,16 @@ export default function NewBid() {
           setLocation(`/requirements/${requirementId}`);
         },
         onError: (err: unknown) => {
-          const msg = err instanceof Error ? err.message : "Failed to place bid";
-          toast({ title: "Error", description: msg, variant: "destructive" });
+          const apiErr = err as { data?: { error?: string; details?: string; code?: string }; message?: string };
+          const msg =
+            apiErr?.data?.details ||
+            apiErr?.data?.error ||
+            (err instanceof Error ? err.message : "Failed to place bid");
+          toast({
+            title: apiErr?.data?.code === "COMPLIANCE_GATE_BLOCKED" ? "Verification required before bidding" : "Unable to place bid",
+            description: msg,
+            variant: "destructive",
+          });
         },
       }
     );
@@ -287,6 +321,33 @@ export default function NewBid() {
             </div>
           )}
         </div>
+
+        {isComplianceGatedRole && !isLoadingCompliance && !isComplianceVerified && (
+          <Alert variant="destructive" className="mb-4" data-testid="alert-compliance-gate">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertDescription className="text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <span>
+                <strong>Compliance verification pending:</strong> Sole and agency contractors must complete Aadhaar / KYC review in the Compliance Vault before placing bids.
+              </span>
+              <Link
+                href="/compliance"
+                className="font-semibold underline underline-offset-2 whitespace-nowrap"
+                data-testid="link-compliance-vault"
+              >
+                Open Compliance Vault
+              </Link>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {isRequirementExpired && (
+          <Alert variant="destructive" className="mb-4" data-testid="alert-auction-closed">
+            <Clock className="h-4 w-4" />
+            <AlertDescription className="text-xs">
+              Bidding is closed for this requirement ({req?.status !== "open" ? `status: ${req?.status}` : "deadline elapsed"}).
+            </AlertDescription>
+          </Alert>
+        )}
 
         <Form {...form}>
           <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
@@ -674,7 +735,7 @@ export default function NewBid() {
                   </FormItem>
                 )} />
                 {isHighlighted && (
-                  <Badge className="mt-2 bg-amber-500 text-white text-xs">Featured bid — ₹50 charge (simulated)</Badge>
+                  <Badge className="mt-2 bg-amber-500 text-white text-xs">Featured bid — ₹50 listing highlight</Badge>
                 )}
               </CardContent>
             </Card>
@@ -692,7 +753,13 @@ export default function NewBid() {
               type="submit"
               size="lg"
               className="w-full font-semibold"
-              disabled={createBidMutation.isPending || !decrementCheck.valid || hasIncompleteBoqRates}
+              disabled={
+                createBidMutation.isPending ||
+                !decrementCheck.valid ||
+                hasIncompleteBoqRates ||
+                isRequirementExpired ||
+                (isComplianceGatedRole && !isLoadingCompliance && !isComplianceVerified)
+              }
               data-testid="button-submit"
             >
               {createBidMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}

@@ -1,5 +1,6 @@
 import PDFDocument from "pdfkit";
 import type { Response } from "express";
+import { calculateGstSplitPaise, rupeesToPaise } from "./gstin-tds.js";
 
 export interface GstInvoiceParams {
   invoiceNumber: string;
@@ -7,9 +8,12 @@ export interface GstInvoiceParams {
   buyerName: string;
   buyerEmail: string;
   buyerGst?: string | null;
+  buyerStateCode?: string | null;
   contractorName: string;
   contractorEmail: string;
   contractorGst?: string | null;
+  contractorStateCode?: string | null;
+  sector?: string | null;
   razorpayLinkedAccountId?: string | null;
   requirementTitle: string;
   requirementId: string;
@@ -19,10 +23,7 @@ export interface GstInvoiceParams {
   razorpayTransferId?: string | null;
 }
 
-// GST rates for works contracts (Indian GST law)
-const GST_RATE = 0.18;          // 18% total
-const CGST_RATE = 0.09;         // 9% CGST
-const SGST_RATE = 0.09;         // 9% SGST
+const DEFAULT_GST_RATE_BPS = 1800; // 18% works contract / services GST
 
 // OmniBid brand colours
 const BRAND_TEAL = "#0f766e";
@@ -46,12 +47,24 @@ export function streamGstInvoice(res: Response, params: GstInvoiceParams): void 
   );
   doc.pipe(res);
 
-  // ─── GST Calculations ──────────────────────────────────────────────────────
-  const taxableValue = params.baseAmount;
-  const cgstAmount = Math.round(taxableValue * CGST_RATE * 100) / 100;
-  const sgstAmount = Math.round(taxableValue * SGST_RATE * 100) / 100;
-  const totalGst = cgstAmount + sgstAmount;
-  const grandTotal = taxableValue + totalGst;
+  // ─── GST Calculations (Unified Integer-Paise Split) ────────────────────────
+  const basePaise = rupeesToPaise(params.baseAmount);
+  const buyerState = params.buyerStateCode || params.buyerGst?.slice(0, 2) || "36";
+  const supplierState = params.contractorStateCode || params.contractorGst?.slice(0, 2) || buyerState;
+  const gstSplit = calculateGstSplitPaise({
+    baseAmountPaise: basePaise,
+    supplierStateCode: supplierState,
+    recipientStateCode: buyerState,
+    rateBps: DEFAULT_GST_RATE_BPS,
+  });
+
+  const taxableValue = basePaise / 100;
+  const cgstAmount = gstSplit.cgstPaise / 100;
+  const sgstAmount = gstSplit.sgstPaise / 100;
+  const utgstAmount = gstSplit.utgstPaise / 100;
+  const igstAmount = gstSplit.igstPaise / 100;
+  const totalGst = gstSplit.totalGstPaise / 100;
+  const grandTotal = (basePaise + gstSplit.totalGstPaise) / 100;
 
   const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
   let y = doc.page.margins.top;
@@ -268,13 +281,23 @@ export function streamGstInvoice(res: Response, params: GstInvoiceParams): void 
 
   taxRow("Taxable Value (Base Amount)", `₹${taxableValue.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
   y += 14;
-  taxRow(`CGST @ ${(CGST_RATE * 100).toFixed(0)}%`, `₹${cgstAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
-  y += 14;
-  taxRow(`SGST @ ${(SGST_RATE * 100).toFixed(0)}%`, `₹${sgstAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
-  y += 14;
+  if (gstSplit.isInterState) {
+    taxRow("IGST @ 18%", `₹${igstAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
+    y += 14;
+  } else if (gstSplit.isUtgst) {
+    taxRow("CGST @ 9%", `₹${cgstAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
+    y += 14;
+    taxRow("UTGST @ 9%", `₹${utgstAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
+    y += 14;
+  } else {
+    taxRow("CGST @ 9%", `₹${cgstAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
+    y += 14;
+    taxRow("SGST @ 9%", `₹${sgstAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
+    y += 14;
+  }
 
   if (params.tdsAmount > 0) {
-    taxRow(`TDS Deducted (Sec 194C @ 2%)`, `-₹${params.tdsAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
+    taxRow(`TDS Deducted (Sec 194C/194J)`, `-₹${params.tdsAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`, y);
     y += 14;
   }
 

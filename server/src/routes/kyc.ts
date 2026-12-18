@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { eq } from "drizzle-orm";
-import { db, usersTable } from "@omnibid/db";
+import { db, usersTable, complianceVaultTable } from "@omnibid/db";
 import { requireAuth } from "../middlewares/auth";
 import { z } from "zod";
 
@@ -54,13 +54,33 @@ router.post("/kyc/verify", requireAuth, async (req, res): Promise<void> => {
 
   // 2. Format validation only — never auto-verify government identity or mint fake Razorpay linked accounts
   //    without an authoritative DigiLocker/NSDL/Razorpay API verification or manual compliance review.
+  const cleanPan = parsed.data.panNumber.trim().toUpperCase();
   const [updatedUser] = await db
     .update(usersTable)
     .set({
       kycStatus: "pending",
+      panNumber: cleanPan,
     })
     .where(eq(usersTable.id, userId))
     .returning();
+
+  const [existingVault] = await db
+    .select()
+    .from(complianceVaultTable)
+    .where(eq(complianceVaultTable.userId, userId));
+
+  if (existingVault) {
+    await db
+      .update(complianceVaultTable)
+      .set({ panNumber: cleanPan, aadhaarStatus: "pending", updatedAt: new Date() })
+      .where(eq(complianceVaultTable.userId, userId));
+  } else {
+    await db.insert(complianceVaultTable).values({
+      userId,
+      panNumber: cleanPan,
+      aadhaarStatus: "pending",
+    });
+  }
 
   res.status(202).json({
     success: true,

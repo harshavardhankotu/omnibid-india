@@ -1,7 +1,9 @@
+import { useState } from "react";
 import Layout from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { RazorpayCheckoutModal } from "@/components/razorpay-checkout-modal";
 import { useGetMySubscription, useUpgradeSubscription, getGetMySubscriptionQueryKey } from "@omnibid/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
@@ -42,16 +44,33 @@ export default function Subscriptions() {
   const { toast } = useToast();
   const { data: sub, isLoading } = useGetMySubscription();
   const upgradeMutation = useUpgradeSubscription();
+  const [showProCheckout, setShowProCheckout] = useState(false);
 
   const handleUpgrade = (plan: "free" | "starter" | "pro") => {
+    if (plan === "pro") {
+      setShowProCheckout(true);
+      return;
+    }
+    if (plan === "starter") {
+      toast({
+        title: "Starter Self-Serve Checkout Unavailable",
+        description: "Self-serve paid activation is currently enabled for Pro (₹999/mo) via Razorpay/UPI checkout.",
+      });
+      return;
+    }
     upgradeMutation.mutate(
       { data: { plan } },
       {
         onSuccess: () => {
-          toast({ title: "Plan upgraded!", description: `You are now on the ${plan} plan.` });
+          toast({ title: "Plan updated!", description: `You are now on the ${plan} plan.` });
           qc.invalidateQueries({ queryKey: getGetMySubscriptionQueryKey() });
         },
-        onError: () => toast({ title: "Error", description: "Upgrade failed", variant: "destructive" }),
+        onError: (err: any) =>
+          toast({
+            title: "Error",
+            description: err?.data?.error ?? err?.message ?? "Plan update failed",
+            variant: "destructive",
+          }),
       }
     );
   };
@@ -112,6 +131,8 @@ export default function Subscriptions() {
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : isCurrent ? (
                       "Current Plan"
+                    ) : plan.id === "pro" ? (
+                      "Upgrade via Checkout"
                     ) : (
                       `Switch to ${plan.name}`
                     )}
@@ -123,9 +144,19 @@ export default function Subscriptions() {
         </div>
 
         <p className="text-center text-xs text-muted-foreground mt-6">
-          Payments are simulated for MVP. No real charges will be made. Razorpay integration coming soon.
+          Paid plan activations require a verified Razorpay or Direct UPI transaction on the server.
         </p>
       </div>
+
+      <RazorpayCheckoutModal
+        isOpen={showProCheckout}
+        onClose={() => setShowProCheckout(false)}
+        type="pro_subscription"
+        onSuccess={() => {
+          setShowProCheckout(false);
+          qc.invalidateQueries({ queryKey: getGetMySubscriptionQueryKey() });
+        }}
+      />
     </Layout>
   );
 }

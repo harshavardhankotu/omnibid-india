@@ -89,8 +89,7 @@ export default function Layout({ children }: LayoutProps) {
 
   const isPro =
     (user as any)?.subscriptionTier === "pro" ||
-    (user as any)?.subscription_tier === "pro" ||
-    (typeof window !== "undefined" && localStorage.getItem("omnibid_pro_active") === "true");
+    (user as any)?.subscription_tier === "pro";
 
   const isProvider =
     user?.role === "provider" ||
@@ -109,6 +108,10 @@ export default function Layout({ children }: LayoutProps) {
     (user?.trustScore ?? 0) >= 100 ||
     user?.email?.endsWith?.("@omnibid.admin");
 
+  const showBuyerMode = !user || isBuyer || isAdmin;
+  const showContractorMode = !user || isProvider || isAdmin;
+  const showAdminMode = Boolean(user && isAdmin);
+
   return (
     <div className="min-h-screen bg-background">
       <header className="sticky top-0 z-50 border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
@@ -125,6 +128,9 @@ export default function Layout({ children }: LayoutProps) {
                 </Link>
                 <Link href="/requirements" className="text-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap">
                   {t("browse")}
+                </Link>
+                <Link href="/quote-comparison" className="text-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap">
+                  Quote Matrix
                 </Link>
                 <Link href="/compliance" className="text-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap">
                   Tax &amp; Rules
@@ -147,51 +153,59 @@ export default function Layout({ children }: LayoutProps) {
               </nav>
             </div>
 
-            {/* Segmented Persona Switcher Pill */}
-            <div className="flex items-center bg-muted/70 dark:bg-muted/40 p-0.5 sm:p-1 rounded-full border border-border shadow-xs">
-              <button
-                type="button"
-                onClick={() => handlePersonaSwitch("buyer")}
-                className={`flex items-center gap-1 px-2 sm:px-3 py-1 rounded-full text-xs transition-all duration-200 ${
-                  activePersona === "buyer"
-                    ? "bg-background text-foreground shadow-xs font-bold"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-                title="Switch to Buyer Mode"
-                data-testid="persona-btn-buyer"
-              >
-                <span>🏢</span>
-                <span className="hidden md:inline font-semibold">Buyer Mode</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handlePersonaSwitch("contractor")}
-                className={`flex items-center gap-1 px-2 sm:px-3 py-1 rounded-full text-xs transition-all duration-200 ${
-                  activePersona === "contractor"
-                    ? "bg-background text-foreground shadow-xs font-bold"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-                title="Switch to Contractor Mode"
-                data-testid="persona-btn-contractor"
-              >
-                <span>🔨</span>
-                <span className="hidden md:inline font-semibold">Contractor Mode</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handlePersonaSwitch("admin")}
-                className={`flex items-center gap-1 px-2 sm:px-3 py-1 rounded-full text-xs transition-all duration-200 ${
-                  activePersona === "admin"
-                    ? "bg-background text-foreground shadow-xs font-bold"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-                title="Switch to Revenue Admin"
-                data-testid="persona-btn-admin"
-              >
-                <span>📊</span>
-                <span className="hidden md:inline font-semibold">Revenue Admin</span>
-              </button>
-            </div>
+            {/* Segmented Role Switcher Pill (scoped to user's allowed modes) */}
+            {(showBuyerMode || showContractorMode || showAdminMode) && (
+              <div className="flex items-center bg-muted/70 dark:bg-muted/40 p-0.5 sm:p-1 rounded-full border border-border shadow-xs">
+                {showBuyerMode && (
+                  <button
+                    type="button"
+                    onClick={() => handlePersonaSwitch("buyer")}
+                    className={`flex items-center gap-1 px-2 sm:px-3 py-1 rounded-full text-xs transition-all duration-200 ${
+                      activePersona === "buyer"
+                        ? "bg-background text-foreground shadow-xs font-bold"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    title="Switch to Buyer Mode"
+                    data-testid="persona-btn-buyer"
+                  >
+                    <span>🏢</span>
+                    <span className="hidden md:inline font-semibold">Buyer Mode</span>
+                  </button>
+                )}
+                {showContractorMode && (
+                  <button
+                    type="button"
+                    onClick={() => handlePersonaSwitch("contractor")}
+                    className={`flex items-center gap-1 px-2 sm:px-3 py-1 rounded-full text-xs transition-all duration-200 ${
+                      activePersona === "contractor"
+                        ? "bg-background text-foreground shadow-xs font-bold"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    title="Switch to Contractor Mode"
+                    data-testid="persona-btn-contractor"
+                  >
+                    <span>🔨</span>
+                    <span className="hidden md:inline font-semibold">Contractor Mode</span>
+                  </button>
+                )}
+                {showAdminMode && (
+                  <button
+                    type="button"
+                    onClick={() => handlePersonaSwitch("admin")}
+                    className={`flex items-center gap-1 px-2 sm:px-3 py-1 rounded-full text-xs transition-all duration-200 ${
+                      activePersona === "admin"
+                        ? "bg-background text-foreground shadow-xs font-bold"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    title="Switch to Revenue Admin"
+                    data-testid="persona-btn-admin"
+                  >
+                    <span>📊</span>
+                    <span className="hidden md:inline font-semibold">Revenue Admin</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="flex items-center gap-1 sm:gap-2">
               <Button
@@ -411,7 +425,7 @@ export default function Layout({ children }: LayoutProps) {
         onClose={() => setShowProModal(false)}
         type="pro_subscription"
         onSuccess={() => {
-          localStorage.setItem("omnibid_pro_active", "true");
+          setShowProModal(false);
         }}
       />
 

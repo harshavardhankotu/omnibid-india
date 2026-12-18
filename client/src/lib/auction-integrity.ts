@@ -247,3 +247,178 @@ export function isSafeHttpUrl(rawUrl: string | undefined | null): boolean {
     return false;
   }
 }
+
+export interface ComparableBidInput {
+  id: string;
+  providerId: string;
+  providerName: string;
+  providerCity?: string | null;
+  providerTrustScore?: number;
+  providerIsVerified?: boolean;
+  providerAvgRating?: number | null;
+  providerReviewCount?: number;
+  bidAmount: number;
+  bidAmountSealed?: boolean;
+  isIdentityMasked?: boolean;
+  status: string;
+  estimatedCompletion: string;
+  executorType?: string;
+  crewSizeOffered?: number | null;
+  isHighlighted?: boolean;
+  isBackhaul?: boolean;
+  message?: string;
+  createdAt: string;
+}
+
+export interface QuoteComparisonRow {
+  bid: ComparableBidInput;
+  rankIndex: number | null;
+  rankLabel: string;
+  isL1: boolean;
+  isFinancialHidden: boolean;
+  isIdentityMasked: boolean;
+  savingsVsBudgetInr: number | null;
+  savingsVsBudgetPct: number | null;
+  deltaVsL1Inr: number | null;
+  deltaVsL1Pct: number | null;
+}
+
+/**
+ * Ranks bids for a reverse auction quote comparison matrix while enforcing
+ * sealed-bid and two-envelope visibility rules.
+ */
+export function buildQuoteComparisonRows(params: {
+  bids: ComparableBidInput[];
+  maxBudget: number;
+  isTwoEnvelope?: boolean;
+  isOwner?: boolean;
+}): QuoteComparisonRow[] {
+  const { bids, maxBudget, isTwoEnvelope = false, isOwner = false } = params;
+
+  const normalized = bids
+    .filter((b) => b.status !== "withdrawn")
+    .map((bid) => {
+      const isEnvAPendingOwner = isTwoEnvelope && isOwner && bid.status === "envelope_a_pending";
+      const isFinancialHidden =
+        Boolean(bid.bidAmountSealed) ||
+        isEnvAPendingOwner ||
+        !Number.isFinite(bid.bidAmount) ||
+        bid.bidAmount <= 0;
+      return {
+        bid,
+        isFinancialHidden,
+        isIdentityMasked: Boolean(bid.isIdentityMasked),
+      };
+    });
+
+  const revealed = normalized
+    .filter((item) => !item.isFinancialHidden)
+    .sort((a, b) => {
+      if (a.bid.bidAmount !== b.bid.bidAmount) {
+        return a.bid.bidAmount - b.bid.bidAmount;
+      }
+      const trustDiff = (b.bid.providerTrustScore ?? 0) - (a.bid.providerTrustScore ?? 0);
+      if (trustDiff !== 0) return trustDiff;
+      return new Date(a.bid.createdAt).getTime() - new Date(b.bid.createdAt).getTime();
+    });
+
+  const hidden = normalized.filter((item) => item.isFinancialHidden);
+  const l1Amount = revealed.length > 0 ? revealed[0].bid.bidAmount : null;
+
+  const revealedRows: QuoteComparisonRow[] = revealed.map((item, idx) => {
+    const amount = item.bid.bidAmount;
+    const savingsVsBudgetInr = maxBudget > 0 ? maxBudget - amount : null;
+    const savingsVsBudgetPct =
+      maxBudget > 0 ? Number((((maxBudget - amount) / maxBudget) * 100).toFixed(1)) : null;
+    const deltaVsL1Inr = l1Amount != null ? amount - l1Amount : null;
+    const deltaVsL1Pct =
+      l1Amount != null && l1Amount > 0
+        ? Number((((amount - l1Amount) / l1Amount) * 100).toFixed(1))
+        : null;
+
+    return {
+      bid: item.bid,
+      rankIndex: idx + 1,
+      rankLabel: `L${idx + 1}`,
+      isL1: idx === 0,
+      isFinancialHidden: false,
+      isIdentityMasked: item.isIdentityMasked,
+      savingsVsBudgetInr,
+      savingsVsBudgetPct,
+      deltaVsL1Inr,
+      deltaVsL1Pct,
+    };
+  });
+
+  const hiddenRows: QuoteComparisonRow[] = hidden.map((item) => ({
+    bid: item.bid,
+    rankIndex: null,
+    rankLabel: "Sealed",
+    isL1: false,
+    isFinancialHidden: true,
+    isIdentityMasked: item.isIdentityMasked,
+    savingsVsBudgetInr: null,
+    savingsVsBudgetPct: null,
+    deltaVsL1Inr: null,
+    deltaVsL1Pct: null,
+  }));
+
+  return [...revealedRows, ...hiddenRows];
+}
+
+function escapeCsvCell(val: string | number | null | undefined): string {
+  const s = String(val ?? "");
+  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function generateQuoteComparisonCsv(
+  requirementTitle: string,
+  maxBudget: number,
+  rows: QuoteComparisonRow[]
+): string {
+  const header = [
+    "Rank",
+    "Supplier",
+    "City",
+    "KYC Status",
+    "Trust Score",
+    "Avg Rating",
+    "Quoted Amount (INR)",
+    "Max Budget (INR)",
+    "Savings vs Budget (INR)",
+    "Savings vs Budget (%)",
+    "Delta vs L1 (INR)",
+    "Estimated Completion",
+    "Execution Mode",
+    "Bid Status",
+  ];
+
+  const dataRows = rows.map((row) => [
+    row.rankLabel,
+    row.bid.providerName,
+    row.isIdentityMasked ? "Masked" : row.bid.providerCity || "India",
+    row.bid.providerIsVerified ? "Verified" : "Pending",
+    row.bid.providerTrustScore ?? 0,
+    row.bid.providerAvgRating != null ? row.bid.providerAvgRating.toFixed(1) : "N/A",
+    row.isFinancialHidden ? "Sealed" : row.bid.bidAmount,
+    maxBudget,
+    row.savingsVsBudgetInr ?? "",
+    row.savingsVsBudgetPct != null ? `${row.savingsVsBudgetPct}%` : "",
+    row.deltaVsL1Inr ?? "",
+    row.bid.estimatedCompletion,
+    row.bid.executorType === "partial" ? "Subcontract / Partial" : "Self-Executing",
+    row.bid.status,
+  ]);
+
+  return [
+    [`Requirement: ${requirementTitle}`],
+    header,
+    ...dataRows,
+  ]
+    .map((line) => line.map(escapeCsvCell).join(","))
+    .join("\n");
+}
+

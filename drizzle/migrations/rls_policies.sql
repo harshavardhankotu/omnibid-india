@@ -81,20 +81,23 @@ CREATE POLICY mutate_requirements ON requirements
   WITH CHECK (buyer_id = auth.uid());
 
 -- =========================================================================
--- BIDS TABLE POLICIES
+-- BIDS TABLE POLICIES (WITH SEALED & TWO-ENVELOPE PROTECTION)
 -- =========================================================================
 
--- SELECT: Users can only view bids they placed (provider_id matches session)
--- Or if they are the buyer who posted the requirement linked to the bid
+-- SELECT: Providers can always view their own bids.
+-- Buyers can view bids on their requirements ONLY when not sealed-unrevealed
+-- and (for two-envelope tenders) after Envelope A approval or award.
 CREATE POLICY select_bids ON bids
   FOR SELECT
   TO authenticated
   USING (
     provider_id = auth.uid() OR
     EXISTS (
-      SELECT 1 FROM requirements
-      WHERE requirements.id = bids.requirement_id
-      AND requirements.buyer_id = auth.uid()
+      SELECT 1 FROM requirements r
+      WHERE r.id = bids.requirement_id
+      AND r.buyer_id = auth.uid()
+      AND (r.auction_type <> 'sealed' OR r.sealed_revealed = true OR r.status <> 'open')
+      AND (r.bid_type <> 'two_envelope' OR bids.status IN ('envelope_a_approved', 'accepted'))
     )
   );
 
@@ -130,7 +133,7 @@ CREATE POLICY mutate_compliance_vault ON compliance_vault
   WITH CHECK (user_id = auth.uid());
 
 -- =========================================================================
--- PAYMENTS, ESCROW, WORK PROOFS & DISPUTES POLICIES (PARTICIPANT-SCOPED)
+-- PAYMENTS, ESCROW, PAYOUTS, LEDGER, WORK PROOFS & DISPUTES POLICIES
 -- =========================================================================
 
 DO $$
@@ -161,13 +164,32 @@ BEGIN
       );
   END IF;
 
+  IF to_regclass('public.milestone_payouts') IS NOT NULL THEN
+    ALTER TABLE milestone_payouts ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON TABLE milestone_payouts FROM anon, authenticated;
+  END IF;
+
+  IF to_regclass('public.ledger_entries') IS NOT NULL THEN
+    ALTER TABLE ledger_entries ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON TABLE ledger_entries FROM anon, authenticated;
+  END IF;
+
+  IF to_regclass('public.revenue_transactions') IS NOT NULL THEN
+    ALTER TABLE revenue_transactions ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS select_revenue_transactions ON revenue_transactions;
+    CREATE POLICY select_revenue_transactions ON revenue_transactions
+      FOR SELECT
+      TO authenticated
+      USING (user_id = auth.uid());
+  END IF;
+
   IF to_regclass('public.disputes') IS NOT NULL THEN
     ALTER TABLE disputes ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS select_disputes ON disputes;
     CREATE POLICY select_disputes ON disputes
       FOR SELECT
       TO authenticated
-      USING (raised_by_id = auth.uid() OR respondent_id = auth.uid());
+      USING (raised_by_id = auth.uid() OR respondent_id = auth.uid() OR opened_by = auth.uid());
   END IF;
 
   IF to_regclass('public.work_proofs') IS NOT NULL THEN

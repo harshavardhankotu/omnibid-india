@@ -17,6 +17,7 @@ import { categoriesTable } from "./categories";
 export const requirementStatusEnum = pgEnum("requirement_status", [
   "open",
   "accepted",
+  "in_escrow",
   "in_progress",
   "disputed",
   "completed",
@@ -29,25 +30,37 @@ export const bidTypeEnum = pgEnum("bid_type", [
   "two_envelope",
 ]);
 
+export const sectorEnum = pgEnum("sector", [
+  "IT",
+  "Construction",
+  "Logistics",
+  "Legal",
+]);
+
 export const requirementsTable = pgTable("requirements", {
   id: uuid("id").primaryKey().defaultRandom(),
   buyerId: uuid("buyer_id")
     .notNull()
     .references(() => usersTable.id),
   categoryId: uuid("category_id")
-    .notNull()
     .references(() => categoriesTable.id),
   title: text("title").notNull(),
-  description: text("description").notNull(),
-  customData: jsonb("custom_data"),
-  city: text("city").notNull(),
-  state: text("state").notNull(),
+  description: text("description").notNull().default(""),
+  sector: sectorEnum("sector").notNull().default("Construction"),
+  customData: jsonb("custom_data").$type<Record<string, any>>().default({}),
+  city: text("city").notNull().default("Bengaluru"),
+  state: text("state").notNull().default("Karnataka"),
   pincode: text("pincode"),
-  maxBudget: decimal("max_budget", { precision: 12, scale: 2 }).notNull(),
-  deadlineHours: integer("deadline_hours").notNull(),
-  auctionEndsAt: timestamp("auction_ends_at", { withTimezone: true }).notNull(),
+  maxBudget: decimal("max_budget", { precision: 12, scale: 2 }).notNull().default("0.00"),
+  budget: decimal("budget", { precision: 12, scale: 2 }),
+  budgetInr: decimal("budget_inr", { precision: 14, scale: 2 }),
+  language: text("language").notNull().default("en"),
+  timeline: text("timeline").notNull().default("30 days"),
+  deadlineHours: integer("deadline_hours").notNull().default(72),
+  auctionEndsAt: timestamp("auction_ends_at", { withTimezone: true }).notNull().defaultNow(),
   status: requirementStatusEnum("status").notNull().default("open"),
   bidType: bidTypeEnum("bid_type").notNull().default("standard"),
+  sealedRevealed: boolean("sealed_revealed").notNull().default(false),
   isMegaProject: boolean("is_mega_project").notNull().default(false),
   isSyndicate: boolean("is_syndicate").notNull().default(false),
   jugaadMode: boolean("jugaad_mode").notNull().default(false),
@@ -76,3 +89,4 @@ export const insertRequirementSchema = createInsertSchema(requirementsTable).omi
 });
 export type InsertRequirement = z.infer<typeof insertRequirementSchema>;
 export type Requirement = typeof requirementsTable.$inferSelect;
+export type NewRequirement = typeof requirementsTable.$inferInsert;

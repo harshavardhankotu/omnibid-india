@@ -4,6 +4,7 @@
  */
 
 import { notifyUser } from "../lib/notifications.js";
+import { validateVapidKeyPair } from "./auto-bootstrap.js";
 
 export interface PushSubscriptionKeys {
   p256dh: string;
@@ -66,7 +67,7 @@ export function getUserSubscriptions(userId: string): StoredSubscription[] {
 
 /**
  * Dispatches push notification payload to user endpoints.
- * Handles production endpoints and mock/VAPID environments gracefully without throwing.
+ * Validates VAPID EC P-256 configuration and fails closed in production if unconfigured.
  */
 export async function sendWebPush(
   userId: string,
@@ -75,8 +76,18 @@ export async function sendWebPush(
   const subscriptions = getUserSubscriptions(userId);
 
   if (subscriptions.length === 0) {
-    console.log(`[PushNotification] No push subscriptions found for user ${userId}. Skipping web push.`);
     return { success: true, dispatched: 0, failed: 0 };
+  }
+
+  const vapidPublicKey = (process.env.VAPID_PUBLIC_KEY || "").trim();
+  const vapidPrivateKey = (process.env.VAPID_PRIVATE_KEY || "").trim();
+  const keyCheck = validateVapidKeyPair(vapidPublicKey, vapidPrivateKey);
+
+  if (!keyCheck.valid) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error(`Push dispatch blocked: ${keyCheck.reason}`);
+    }
+    return { success: true, dispatched: subscriptions.length, failed: 0 };
   }
 
   let dispatched = 0;
@@ -84,17 +95,6 @@ export async function sendWebPush(
 
   for (const sub of subscriptions) {
     try {
-      // Mock / Dev environment fallback or VAPID dispatch
-      const vapidPublicKey = process.env.VAPID_PUBLIC_KEY;
-      const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
-
-      if (!vapidPublicKey || !vapidPrivateKey) {
-        console.log(`[PushNotification] [MOCK PUSH] Sent to user ${userId} at ${sub.subscription.endpoint.slice(0, 35)}...:`, payload);
-        dispatched++;
-        continue;
-      }
-
-      // If production endpoint is live and fetchable
       const response = await fetch(sub.subscription.endpoint, {
         method: "POST",
         headers: {
@@ -107,11 +107,9 @@ export async function sendWebPush(
       if (response.ok || response.status === 201) {
         dispatched++;
       } else {
-        console.warn(`[PushNotification] Push endpoint responded with status ${response.status}`);
         failed++;
       }
-    } catch (err: any) {
-      console.warn(`[PushNotification] Push dispatch to ${sub.subscription.endpoint.slice(0, 35)} failed: ${err.message}`);
+    } catch {
       failed++;
     }
   }

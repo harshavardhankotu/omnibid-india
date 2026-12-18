@@ -1,10 +1,11 @@
 import { Router, type IRouter } from "express";
 import { eq, or, and, desc } from "drizzle-orm";
-import { db, disputesTable, requirementsTable, bidsTable, usersTable, paymentsTable } from "@omnibid/db";
+import { db, disputesTable, requirementsTable, bidsTable, usersTable, paymentsTable, milestonePayoutsTable } from "@omnibid/db";
 import { requireAuth } from "../middlewares/auth";
 import { notifyUser } from "../lib/notifications";
 import { isAdminIdentity } from "../lib/security.js";
 import { syncUnifiedEscrowStatus } from "../services/escrow.service.js";
+import { LedgerService } from "../services/ledger.service.js";
 import { z } from "zod";
 
 const router: IRouter = Router();
@@ -35,18 +36,43 @@ interface PendingMutualProposal {
   proposedAt: string;
 }
 
-// Tracks two-party consent for mutual settlements so no single participant can close a dispute unilaterally
-const mutualSettlementProposals = new Map<string, PendingMutualProposal>();
+const MUTUAL_PROPOSAL_PREFIX = "__MUTUAL_PROPOSAL__:";
 
+function encodePendingProposal(proposal: PendingMutualProposal): string {
+  return `${MUTUAL_PROPOSAL_PREFIX}${JSON.stringify(proposal)}`;
+}
+
+function parsePendingProposal(
+  resolutionNote: string | null | undefined,
+  status: string
+): PendingMutualProposal | null {
+  if (status === "resolved" || status === "cancelled") return null;
+  if (!resolutionNote || !resolutionNote.startsWith(MUTUAL_PROPOSAL_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(resolutionNote.slice(MUTUAL_PROPOSAL_PREFIX.length));
+    if (
+      parsed &&
+      typeof parsed.proposedById === "string" &&
+      (parsed.settlementAction === "release_to_escrow" || parsed.settlementAction === "refund_buyer")
+    ) {
+      return parsed as PendingMutualProposal;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+// Preserved test helper signature; proposal state now lives durably in disputesTable
 export function resetDisputeProposalsForTests(): void {
-  mutualSettlementProposals.clear();
+  // No-op: proposals are stored in DB so restarts / multiple instances share truth
 }
 
 async function formatDispute(d: typeof disputesTable.$inferSelect) {
   const [raisedBy] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, d.raisedById));
   const [respondent] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, d.respondentId));
   const [req] = await db.select({ title: requirementsTable.title }).from(requirementsTable).where(eq(requirementsTable.id, d.requirementId));
-  const pendingProposal = mutualSettlementProposals.get(d.id) ?? null;
+  const pendingProposal = parsePendingProposal(d.resolutionNote, d.status);
   return {
     id: d.id,
     requirementId: d.requirementId,
@@ -63,7 +89,7 @@ async function formatDispute(d: typeof disputesTable.$inferSelect) {
     response: d.response,
     responseEvidenceUrl: d.responseEvidenceUrl,
     resolution: d.resolution,
-    resolutionNote: d.resolutionNote,
+    resolutionNote: pendingProposal ? null : d.resolutionNote,
     resolvedAt: d.resolvedAt?.toISOString() ?? null,
     createdAt: d.createdAt.toISOString(),
     pendingMutualProposalBy: pendingProposal?.proposedById ?? null,
@@ -192,17 +218,23 @@ router.post("/disputes/:id/resolve", requireAuth, async (req, res): Promise<void
     return;
   }
 
-  // 2. Mutual settlements initiated by a non-admin require confirmation by BOTH parties
-  if (resolution === "mutual" && !isAdmin) {
-    const existingProposal = mutualSettlementProposals.get(id);
+  // 2. Mutual settlements initiated by a non-admin require confirmation by BOTH parties (persisted in DB)
+  const existingProposal = parsePendingProposal(dispute.resolutionNote, dispute.status);
 
+  if (resolution === "mutual" && !isAdmin) {
     if (!existingProposal) {
-      mutualSettlementProposals.set(id, {
+      const encoded = encodePendingProposal({
         proposedById: callerId,
         resolutionNote,
         settlementAction,
         proposedAt: new Date().toISOString(),
       });
+
+      const [updatedPending] = await db
+        .update(disputesTable)
+        .set({ resolutionNote: encoded })
+        .where(eq(disputesTable.id, id))
+        .returning();
 
       const counterpartyId = callerId === dispute.raisedById ? dispute.respondentId : dispute.raisedById;
       await notifyUser(
@@ -213,7 +245,7 @@ router.post("/disputes/:id/resolve", requireAuth, async (req, res): Promise<void
       ).catch(() => {/* non-critical */});
 
       res.status(202).json({
-        ...(await formatDispute(dispute)),
+        ...(await formatDispute(updatedPending ?? dispute)),
         awaitingCounterpartyConsent: true,
         message: "Mutual settlement proposal recorded. The other party must confirm before the dispute is closed.",
       });
@@ -230,16 +262,20 @@ router.post("/disputes/:id/resolve", requireAuth, async (req, res): Promise<void
 
   // 3. Finalize resolution and bind escrow/payment transition atomically
   const finalSettlementAction =
-    mutualSettlementProposals.get(id)?.settlementAction ?? settlementAction;
+    existingProposal?.settlementAction ?? settlementAction;
 
+  const isRefundSettlement =
+    resolution === "buyer_wins" || (resolution === "mutual" && finalSettlementAction === "refund_buyer");
+
+  const finalNoteBase = isAdmin ? `[Admin Arbitration] ${resolutionNote}` : resolutionNote;
   const [updated] = await db.update(disputesTable).set({
     resolution,
-    resolutionNote: isAdmin ? `[Admin Arbitration] ${resolutionNote}` : resolutionNote,
+    resolutionNote: isRefundSettlement
+      ? `${finalNoteBase} [Refund marked for manual gateway reconciliation]`
+      : finalNoteBase,
     status: "resolved",
     resolvedAt: new Date(),
   }).where(eq(disputesTable.id, id)).returning();
-
-  mutualSettlementProposals.delete(id);
 
   // Check if any OTHER open disputes remain on this requirement before unfreezing/transitioning escrow
   const otherDisputes = await db
@@ -259,6 +295,35 @@ router.post("/disputes/:id/resolve", requireAuth, async (req, res): Promise<void
         escrowStatus: "refunded",
         requirementStatus: "cancelled",
       });
+
+      const [paymentRow] = await db
+        .select()
+        .from(paymentsTable)
+        .where(eq(paymentsTable.requirementId, dispute.requirementId));
+
+      if (paymentRow) {
+        const succeededPayouts = (
+          await db
+            .select()
+            .from(milestonePayoutsTable)
+            .where(eq(milestonePayoutsTable.requirement_id, dispute.requirementId))
+        ).filter((p) => p.status === "succeeded");
+        const alreadyPaidPaise = succeededPayouts.reduce((sum, p) => sum + Number(p.amount_paise || 0), 0);
+        const netTotalPaise = Math.round(Number(paymentRow.netToProvider) * 100);
+        const remainingContractorPaise = Math.max(0, netTotalPaise - alreadyPaidPaise);
+
+        await LedgerService.recordRefundOrDisputeReversalJournal({
+          journalId: `dispute_refund:${id}`,
+          entryType: "dispute_reversal",
+          requirementId: dispute.requirementId,
+          paymentId: paymentRow.id,
+          remainingContractorPayablePaise: remainingContractorPaise,
+          tdsReversalPaise: alreadyPaidPaise === 0 ? Math.round(Number(paymentRow.tdsAmount) * 100) : 0,
+          platformFeeReversalPaise:
+            alreadyPaidPaise === 0 ? Math.round(Number(paymentRow.platformFeeAmount) * 100) : 0,
+          reason: `Dispute ${id} resolved (${resolution})`,
+        });
+      }
     } else {
       // 'provider_wins' or 'mutual' releasing back to held escrow for payout
       escrowOutcome = "held";
@@ -285,6 +350,9 @@ router.post("/disputes/:id/resolve", requireAuth, async (req, res): Promise<void
     ...(await formatDispute(updated)),
     awaitingCounterpartyConsent: false,
     escrowOutcome,
+    ...(escrowOutcome === "refunded"
+      ? { refundReconciliationStatus: "manual_gateway_refund_required" }
+      : {}),
   });
 });
 

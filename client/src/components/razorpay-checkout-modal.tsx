@@ -214,22 +214,24 @@ export function RazorpayCheckoutModal({
       }
 
       const result = await res.json();
+      const isConfirmedPaid = result?.status === "paid";
 
-      if (type === "pro_subscription") {
+      if (isConfirmedPaid && type === "pro_subscription") {
         localStorage.setItem("omnibid_pro_active", "true");
       }
 
       toast({
-        title: "🎉 Payment Verified via UPI!",
+        title: isConfirmedPaid ? "Payment Verified via UPI" : "UTR Submitted for Reconciliation",
         description:
-          type === "lead_unlock"
-            ? "Lead unlocked! Official verified tender link & contact details are now accessible."
-            : type === "pro_subscription"
-            ? "OmniBid Pro Contractor status activated!"
-            : "Escrow funds locked successfully.",
+          result?.message ||
+          (isConfirmedPaid
+            ? "Payment confirmed."
+            : "Your UTR reference is queued for manual reconciliation before access or milestone credit is activated."),
       });
 
-      onSuccess?.(result);
+      if (isConfirmedPaid) {
+        onSuccess?.(result);
+      }
       onClose();
     } catch (err: any) {
       toast({
@@ -333,67 +335,17 @@ export function RazorpayCheckoutModal({
         rzp.open();
         return;
       } catch (e) {
-        console.warn("Razorpay window launch error, switching to simulation:", e);
+        console.warn("Razorpay window launch error:", e);
       }
     }
 
-    // In sandbox or fallback mode, verify simulated payment
-    await handleSimulatedPayment();
-  };
-
-  const handleSimulatedPayment = async () => {
-    if (!orderDetails) return;
-    setIsProcessingPayment(true);
-    const token = localStorage.getItem("omnibid_token");
-
-    try {
-      const mockPaymentId = `pay_sim_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-      const res = await fetch("/api/payments/verify-checkout", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          razorpayOrderId: orderDetails.orderId,
-          razorpayPaymentId: mockPaymentId,
-          razorpaySignature: "mock_signature_valid",
-        }),
-      });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || "Simulation verification failed");
-      }
-
-      if (type === "pro_subscription") {
-        localStorage.setItem("omnibid_pro_active", "true");
-      }
-
-      toast({
-        title: "✅ Payment Confirmed",
-        description:
-          type === "lead_unlock"
-            ? "Direct Buyer Contact & Official Tender Link Unlocked!"
-            : type === "pro_subscription"
-            ? "Pro Subscription Activated!"
-            : "Escrow Locked & Requirement In Escrow!",
-      });
-
-      onSuccess?.({
-        razorpay_order_id: orderDetails.orderId,
-        razorpay_payment_id: mockPaymentId,
-      });
-      onClose();
-    } catch (err: any) {
-      toast({
-        title: "Payment Error",
-        description: err?.message || "Failed to verify transaction.",
-        variant: "destructive",
-      });
-    } finally {
-      setIsProcessingPayment(false);
-    }
+    setIsProcessingPayment(false);
+    toast({
+      title: "Gateway checkout unavailable",
+      description:
+        "Razorpay sandbox/live checkout requires configured gateway credentials and Checkout JS SDK. No payment was recorded.",
+      variant: "destructive",
+    });
   };
 
   const amountPayableInr =
@@ -417,7 +369,7 @@ export function RazorpayCheckoutModal({
               </Badge>
             ) : (
               <Badge className="bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                <ShieldCheck className="h-3.5 w-3.5" /> 100% ESCROW VAULT
+                <ShieldCheck className="h-3.5 w-3.5" /> PILOT MILESTONE SETTLEMENT
               </Badge>
             )}
           </div>
@@ -574,12 +526,14 @@ export function RazorpayCheckoutModal({
                 <Button
                   className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold flex items-center justify-center gap-1.5 mt-2"
                   onClick={handleLaunchRazorpay}
-                  disabled={isLoadingOrder || isProcessingPayment}
+                  disabled={isLoadingOrder || isProcessingPayment || !orderDetails}
                 >
                   {isProcessingPayment ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" /> Processing Razorpay...
                     </>
+                  ) : !orderDetails ? (
+                    <>Razorpay Gateway Not Configured</>
                   ) : (
                     <>
                       <IndianRupee className="h-4 w-4" /> Pay ₹{amountPayableInr.toLocaleString("en-IN")} via Gateway
@@ -594,10 +548,10 @@ export function RazorpayCheckoutModal({
               <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <span>
                 {type === "escrow_deposit"
-                  ? "Escrow protection under Section 10(2) PSS Act. Funds disbursed only upon your milestone signoff."
+                  ? "Pilot settlement preview: milestone releases require buyer signoff and verified payment configuration. Statutory escrow and tax treatment apply before paid rollout."
                   : type === "pro_subscription"
-                  ? "Pro Contractor membership includes DigiLocker verification, 0% platform fee surcharges, and priority L1 tender alerts."
-                  : "Lead unlock includes direct buyer contact details, verified government tender portal URL, and complete BOQ breakdown."}
+                  ? "Pro Contractor membership includes compliance badge tracking and tender alert tools."
+                  : "Lead unlock provides verified reference links and direct contact details where available."}
               </span>
             </div>
           </div>

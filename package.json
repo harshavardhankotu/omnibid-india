@@ -13,6 +13,7 @@
     "build": "npm run build --workspace=@omnibid/client && npm run build --workspace=@omnibid/server",
     "start": "node server/dist/index.mjs",
     "typecheck": "tsc -b shared/api-zod shared/api-client-react drizzle && npm run typecheck --workspaces --if-present",
+    "schema:check": "tsx scripts/check-schema-sync.ts",
     "lint": "npm run typecheck",
     "test": "vitest run",
     "dev:client": "npm run dev --workspace=@omnibid/client",

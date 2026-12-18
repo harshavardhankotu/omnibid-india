@@ -1,10 +1,5 @@
 import crypto from "crypto";
 import { lookupPinCode } from "./smart-parser.service.js";
-import {
-  calculateGstinChecksum,
-  validateGSTIN,
-  type GstinValidationResult,
-} from "../lib/gstin-tds.js";
 import { broadcastDeal } from "./auto-broadcaster.js";
 import {
   selfDrivingTendersMap,
@@ -185,24 +180,8 @@ function estimateBudgetInr(title: string, category: string): number {
 }
 
 /**
- * Generates a valid Mod-36 GSTIN with the correct state prefix.
+ * Synthetic GSTIN generation is prohibited: public authorities retain empty GSTIN until verified.
  */
-function generateAuthorityGstin(stateCode: string, authorityName: string): string {
-  const panBase = crypto
-    .createHash("md5")
-    .update(authorityName)
-    .digest("hex")
-    .toUpperCase();
-  
-  // PAN structure: 5 letters + 4 digits + 1 letter (Government/Corporate 'C' or 'G')
-  const alpha5 = "AAACG";
-  const num4 = panBase.replace(/\D/g, "").padEnd(4, "1").substring(0, 4);
-  const checkChar = "Z";
-  const pan10 = `${alpha5}${num4}${checkChar}`;
-  const base14 = `${stateCode}${pan10}1Z`;
-  const checksum = calculateGstinChecksum(base14);
-  return `${base14}${checksum}`;
-}
 
 /**
  * Fetches real active tenders from the Central Public Procurement Portal (CPPP).
@@ -387,8 +366,7 @@ export async function harvestRealIndianTenders(): Promise<HarvestResult> {
     const loc = resolveIndianLocation(`${cppp.title} ${cppp.authority}`);
     const cat = categorizeTender(cppp.title);
     const budget = estimateBudgetInr(cppp.title, cat.category);
-    const buyerGstin = generateAuthorityGstin(loc.stateCode, cppp.authority);
-    const gstinValidation: GstinValidationResult = validateGSTIN(buyerGstin);
+    const buyerGstin = "";
 
     // Submission closing date or default 72 hours
     let deadlineHours = 72;
@@ -401,7 +379,7 @@ export async function harvestRealIndianTenders(): Promise<HarvestResult> {
     const auctionEndsAt = new Date(now + deadlineHours * 3600 * 1000).toISOString();
 
     const emdAmountInr = Math.round(budget * 0.02);
-    const boqSummary = `Official CPWD/CPPP Schedule of Quantities (SOQ) for ${cppp.title}. Technical compliance as per Indian Standards (IS), mandatory E-Way bill generation, and milestone-linked RA bill releases.`;
+    const boqSummary = `Official CPWD/CPPP Schedule of Quantities (SOQ) for ${cppp.title}. Verify GSTIN and tender annexures directly on the source portal.`;
 
     const matchedOffers = matchContextualOffers({
       title: cppp.title,
@@ -425,8 +403,8 @@ export async function harvestRealIndianTenders(): Promise<HarvestResult> {
       status: "open",
       buyerName: cppp.authority,
       buyerGstin,
-      buyerEntityType: gstinValidation.entityType || "Company",
-      tdsRate: gstinValidation.tdsRate,
+      buyerEntityType: "Public Authority (GSTIN Unverified)",
+      tdsRate: 0.02,
       isRealVerifiedTender: true,
       externalSourceUrl: cppp.sourceUrl,
       sourcePortal: "CPPP",
@@ -443,7 +421,7 @@ export async function harvestRealIndianTenders(): Promise<HarvestResult> {
         boqSummary,
         refNo: cppp.refNo,
         closingDateStr: cppp.closingDateStr,
-        gstVerified: gstinValidation.isValid,
+        gstVerified: false,
         harvestedAt: new Date().toISOString(),
       },
       createdAt: new Date().toISOString(),
@@ -463,14 +441,13 @@ export async function harvestRealIndianTenders(): Promise<HarvestResult> {
     const loc = resolveIndianLocation(`${rss.title} ${rss.authority} ${rss.snippet}`);
     const cat = categorizeTender(`${rss.title} ${rss.snippet}`);
     const budget = estimateBudgetInr(`${rss.title} ${rss.snippet}`, cat.category);
-    const buyerGstin = generateAuthorityGstin(loc.stateCode, rss.authority);
-    const gstinValidation: GstinValidationResult = validateGSTIN(buyerGstin);
+    const buyerGstin = "";
 
-    const deadlineHours = 48 + Math.floor(Math.random() * 48); // 48 - 96 hours
+    const deadlineHours = 72;
     const auctionEndsAt = new Date(now + deadlineHours * 3600 * 1000).toISOString();
 
     const emdAmountInr = Math.round(budget * 0.02);
-    const boqSummary = `Public tender notice issued by ${rss.authority}. Itemized commercial supply specifications, compliance with relevant BIS/IS standards, standard retention & 2% Section 194C TDS.`;
+    const boqSummary = `Public tender notice issued by ${rss.authority}. Verify GSTIN, tender schedule, and statutory terms on the official portal.`;
 
     const matchedOffers = matchContextualOffers({
       title: rss.title,
@@ -483,7 +460,7 @@ export async function harvestRealIndianTenders(): Promise<HarvestResult> {
       title: rss.title,
       description: rss.snippet
         ? `${rss.snippet} (Issuing Authority: ${rss.authority})`
-        : `Verified public procurement tender notice floated by ${rss.authority}. Commercial quotations and reverse bidding invited.`,
+        : `Public procurement tender notice floated by ${rss.authority}.`,
       category: cat.category,
       sector: cat.sector,
       city: loc.city,
@@ -496,8 +473,8 @@ export async function harvestRealIndianTenders(): Promise<HarvestResult> {
       status: "open",
       buyerName: rss.authority,
       buyerGstin,
-      buyerEntityType: gstinValidation.entityType || "Company",
-      tdsRate: gstinValidation.tdsRate,
+      buyerEntityType: "Public Authority (GSTIN Unverified)",
+      tdsRate: 0.02,
       isRealVerifiedTender: true,
       externalSourceUrl: rss.sourceUrl,
       sourcePortal: rss.sourceUrl.includes("gem.gov.in") ? "GeM" : "PublicNotice",
@@ -512,7 +489,7 @@ export async function harvestRealIndianTenders(): Promise<HarvestResult> {
         issuingAuthority: rss.authority,
         emdAmountInr,
         boqSummary,
-        gstVerified: gstinValidation.isValid,
+        gstVerified: false,
         harvestedAt: new Date().toISOString(),
       },
       createdAt: new Date().toISOString(),

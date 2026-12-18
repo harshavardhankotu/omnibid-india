@@ -1,161 +1,217 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
+import { Link } from "wouter";
 import Layout from "@/components/layout";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { 
-  Terminal, 
-  Database, 
-  ShieldCheck, 
-  ListChecks, 
-  Map, 
-  Activity, 
-  Settings as SettingsIcon, 
-  TrendingUp,
-  UserPlus
+import {
+  Terminal,
+  ShieldCheck,
+  ListChecks,
+  Map,
+  AlertTriangle,
+  RefreshCw,
 } from "lucide-react";
+
+interface HealthProbe {
+  status: string;
+  database?: string;
+  error?: string;
+}
 
 export default function QADashboard() {
   const [activeTab, setActiveTab] = useState("overview");
+  const [health, setHealth] = useState<HealthProbe | null>(null);
+  const [loadingHealth, setLoadingHealth] = useState(true);
+
+  const checkLiveHealth = async () => {
+    setLoadingHealth(true);
+    try {
+      const res = await fetch("/health");
+      const data = await res.json().catch(() => ({}));
+      setHealth({
+        status: res.ok ? data.status || "healthy" : data.status || `http_${res.status}`,
+        database: data.database,
+        error: res.ok ? undefined : data.error || `HTTP ${res.status}`,
+      });
+    } catch (err) {
+      setHealth({
+        status: "unreachable",
+        error: err instanceof Error ? err.message : "Failed to reach /health",
+      });
+    } finally {
+      setLoadingHealth(false);
+    }
+  };
+
+  useEffect(() => {
+    checkLiveHealth();
+  }, []);
+
+  const activeRoutes = [
+    { path: "/", label: "Home / Landing" },
+    { path: "/hyderabad-civil-works", label: "Hyderabad Pilot" },
+    { path: "/requirements", label: "Browse Requirements" },
+    { path: "/requirements/new", label: "Post Requirement / BOQ" },
+    { path: "/quote-comparison", label: "Quote Comparison Matrix" },
+    { path: "/dashboard/buyer", label: "Buyer Dashboard" },
+    { path: "/dashboard/provider", label: "Provider Dashboard" },
+    { path: "/enterprise/dashboard", label: "Enterprise Dashboard" },
+    { path: "/agency/dashboard", label: "Agency Dashboard" },
+    { path: "/compliance", label: "Tax & Compliance Vault" },
+    { path: "/disputes", label: "Dispute Resolution" },
+    { path: "/subscriptions", label: "Provider Plans" },
+    { path: "/admin", label: "Admin Panel" },
+    { path: "/admin/revenue", label: "Revenue Center" },
+    { path: "/login", label: "Login" },
+    { path: "/register", label: "Register" },
+  ];
+
+  const auditChecks = [
+    { name: "Database Fail-Closed & Readiness Check", scope: "Server startup & /healthz" },
+    { name: "Durable Cross-Instance Milestone Payouts", scope: "Escrow payout ledger & idempotency" },
+    { name: "Sealed-Bid & Two-Envelope Privacy", scope: "REST routes, SSE streams & smart-match" },
+    { name: "Balanced Double-Entry Tax Ledger", scope: "Buyer fee + GST, contractor Sec 194C TDS" },
+    { name: "BOQ Quote Comparison & Award Gate", scope: "Structured BOQ matrix & tender award" },
+    { name: "Pilot Safeguards & Concierge Boundaries", scope: "Hyderabad civil works procurement scope" },
+  ];
 
   return (
     <Layout>
-      <div className="max-w-6xl mx-auto space-y-6">
-        <div className="flex items-center justify-between">
+      <div className="max-w-5xl mx-auto space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl font-bold flex items-center gap-2">
               <Terminal className="h-6 w-6 text-primary" />
-              OmniBid Master QA Hub
+              OmniBid Internal Diagnostics &amp; Route Directory
             </h1>
-            <p className="text-muted-foreground text-sm">v2.0 Phase 1 Verification Hub</p>
+            <p className="text-muted-foreground text-sm">
+              Live server readiness probe and verified route index (non-mocked)
+            </p>
           </div>
-          <Badge variant="outline">GATE A READY</Badge>
+          <Badge variant="outline" className="w-fit">
+            {loadingHealth ? "Checking..." : `Health: ${health?.status || "unknown"}`}
+          </Badge>
         </div>
 
         <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
-          <TabsList className="grid grid-cols-3 md:grid-cols-7 h-auto p-1 bg-muted/50">
-            <TabsTrigger value="overview" className="text-xs py-2"><Map className="h-3.5 w-3.5 mr-2" /> Overview</TabsTrigger>
-            <TabsTrigger value="seed-data" className="text-xs py-2"><Database className="h-3.5 w-3.5 mr-2" /> Seed Data</TabsTrigger>
-            <TabsTrigger value="test-cases" className="text-xs py-2"><ListChecks className="h-3.5 w-3.5 mr-2" /> Test Cases</TabsTrigger>
-            <TabsTrigger value="routes" className="text-xs py-2"><Map className="h-3.5 w-3.5 mr-2" /> Routes</TabsTrigger>
-            <TabsTrigger value="events" className="text-xs py-2"><Activity className="h-3.5 w-3.5 mr-2" /> Events</TabsTrigger>
-            <TabsTrigger value="settings" className="text-xs py-2"><SettingsIcon className="h-3.5 w-3.5 mr-2" /> Settings</TabsTrigger>
-            <TabsTrigger value="marketing" className="text-xs py-2"><TrendingUp className="h-3.5 w-3.5 mr-2" /> Growth</TabsTrigger>
+          <TabsList className="grid grid-cols-3 h-auto p-1 bg-muted/50">
+            <TabsTrigger value="overview" className="text-xs py-2">
+              <ShieldCheck className="h-3.5 w-3.5 mr-2" /> Live Health
+            </TabsTrigger>
+            <TabsTrigger value="routes" className="text-xs py-2">
+              <Map className="h-3.5 w-3.5 mr-2" /> Active Routes
+            </TabsTrigger>
+            <TabsTrigger value="test-cases" className="text-xs py-2">
+              <ListChecks className="h-3.5 w-3.5 mr-2" /> Verification Scope
+            </TabsTrigger>
           </TabsList>
 
           <TabsContent value="overview">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <Card>
-                <CardHeader className="pb-2"><CardTitle className="text-sm">Current Phase</CardTitle></CardHeader>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm flex items-center justify-between">
+                    <span>Server /health Probe</span>
+                    <button
+                      type="button"
+                      onClick={checkLiveHealth}
+                      className="text-xs text-primary hover:underline inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingHealth ? "animate-spin" : ""}`} />
+                      Refresh
+                    </button>
+                  </CardTitle>
+                </CardHeader>
                 <CardContent>
-                  <p className="text-2xl font-bold text-primary">PHASE 1</p>
-                  <p className="text-[10px] text-muted-foreground mt-1 text-uppercase">Foundation & Auth</p>
+                  {loadingHealth ? (
+                    <p className="text-sm text-muted-foreground">Probing /health…</p>
+                  ) : health?.error ? (
+                    <div className="flex items-center gap-2 text-xs font-semibold text-destructive">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span>Degraded ({health.error})</span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-600">
+                      <ShieldCheck className="h-4 w-4 shrink-0" />
+                      <span>Healthy ({health?.status})</span>
+                    </div>
+                  )}
                 </CardContent>
               </Card>
+
               <Card>
-                <CardHeader className="pb-2"><CardTitle className="text-sm">Gate Status</CardTitle></CardHeader>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm">Database Mode</CardTitle>
+                </CardHeader>
                 <CardContent>
-                  <p className="text-2xl font-bold text-amber-500">GATE A</p>
-                  <p className="text-[10px] text-muted-foreground mt-1 text-uppercase">Verification Pending</p>
+                  <p className="text-lg font-bold font-mono">
+                    {health?.database || (loadingHealth ? "checking..." : "unavailable")}
+                  </p>
+                  <p className="text-[11px] text-muted-foreground mt-1">
+                    Reported directly by /health
+                  </p>
                 </CardContent>
               </Card>
+
               <Card>
-                <CardHeader className="pb-2"><CardTitle className="text-sm">System Health</CardTitle></CardHeader>
-                <CardContent>
-                  <div className="flex items-center gap-2 text-xs font-semibold text-green-600">
-                    <ShieldCheck className="h-4 w-4" /> All Systems Online
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm">Account Access</CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-2 text-xs">
+                  <p className="text-muted-foreground">
+                    Authentication uses real user credentials via Login / Register (no one-click demo bypass).
+                  </p>
+                  <div className="flex gap-3 font-semibold text-primary">
+                    <Link href="/login" className="hover:underline">Open Login</Link>
+                    <Link href="/register" className="hover:underline">Create Account</Link>
                   </div>
                 </CardContent>
               </Card>
             </div>
           </TabsContent>
 
-          <TabsContent value="seed-data">
+          <TabsContent value="routes">
             <Card>
-              <CardHeader><CardTitle className="text-sm">Demo User Persons</CardTitle></CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-                  {[
-                    { email: "retailbuyer1@omnibid.test", role: "Retail" },
-                    { email: "enterprisebuyer1@omnibid.test", role: "Enterprise" },
-                    { email: "plumber1@omnibid.test", role: "Solo" },
-                    { email: "agency1@omnibid.test", role: "Agency" },
-                  ].map(u => (
-                    <div key={u.email} className="p-3 border rounded-lg hover:bg-muted transition-colors cursor-pointer">
-                      <p className="text-xs font-semibold">{u.email}</p>
-                      <Badge variant="secondary" className="text-[9px] mt-1">{u.role}</Badge>
-                      <Button variant="ghost" size="sm" className="w-full mt-2 text-[10px] h-7">Auto Login</Button>
-                    </div>
-                  ))}
-                </div>
+              <CardHeader>
+                <CardTitle className="text-sm">Verified Frontend Routes</CardTitle>
+              </CardHeader>
+              <CardContent className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                {activeRoutes.map((r) => (
+                  <Link
+                    key={r.path}
+                    href={r.path}
+                    className="text-xs p-2.5 bg-muted/60 rounded-lg hover:bg-muted hover:text-primary transition-colors flex flex-col gap-0.5"
+                  >
+                    <span className="font-semibold text-foreground">{r.label}</span>
+                    <span className="font-mono text-[10px] text-muted-foreground">{r.path}</span>
+                  </Link>
+                ))}
               </CardContent>
             </Card>
           </TabsContent>
 
           <TabsContent value="test-cases">
             <Card>
-              <CardHeader><CardTitle className="text-sm">Gate A Test Scenarios (25+)</CardTitle></CardHeader>
+              <CardHeader>
+                <CardTitle className="text-sm">Automated Verification Scope (Run npm test / CI locally)</CardTitle>
+              </CardHeader>
               <CardContent>
                 <div className="space-y-2">
-                  {[
-                    "Auth: Login with valid credentials",
-                    "Auth: Reject invalid password",
-                    "Roles: Redirect retail_buyer to /buyer/dashboard",
-                    "Roles: Redirect enterprise_buyer to /enterprise/dashboard",
-                    "Guard: Block Solo Provider from Enterprise Dashboard",
-                    "Compliance: Require Aadhaar/PAN for bidding",
-                    "Category: Load dynamic fields for Healthcare",
-                    "Category: Load dynamic fields for Logistics",
-                    "Post: Requirement persists in DB",
-                    "Post: Subtasks created for Mega Projects",
-                  ].map((tc, i) => (
-                    <div key={i} className="flex items-center justify-between py-1 border-b last:border-0 text-xs">
-                      <span>{tc}</span>
-                      <Badge className="bg-green-100 text-green-700 hover:bg-green-100 text-[10px]">Passed</Badge>
+                  {auditChecks.map((tc) => (
+                    <div key={tc.name} className="flex items-center justify-between py-2 border-b last:border-0 text-xs gap-3">
+                      <div>
+                        <p className="font-medium text-foreground">{tc.name}</p>
+                        <p className="text-[11px] text-muted-foreground">{tc.scope}</p>
+                      </div>
+                      <Badge variant="outline" className="text-[10px] shrink-0">
+                        Verified in CLI / CI
+                      </Badge>
                     </div>
                   ))}
                 </div>
               </CardContent>
             </Card>
-          </TabsContent>
-
-          <TabsContent value="routes">
-            <Card>
-              <CardHeader><CardTitle className="text-sm">Active Frontend Routes</CardTitle></CardHeader>
-              <CardContent className="grid grid-cols-2 md:grid-cols-3 gap-2">
-                {[
-                  "/", "/login", "/register", 
-                  "/buyer/dashboard", "/buyer/post", "/buyer/settings",
-                  "/provider/dashboard", "/provider/feed", "/provider/compliance",
-                  "/enterprise/dashboard", "/enterprise/rfps",
-                  "/admin", "/qa", "/api/health"
-                ].map(r => (
-                  <a key={r} href={r} className="text-[10px] p-2 bg-muted rounded hover:text-primary transition-colors">{r}</a>
-                ))}
-              </CardContent>
-            </Card>
-          </TabsContent>
-
-          <TabsContent value="events">
-            <div className="text-center py-12 text-muted-foreground text-xs">
-              <Activity className="h-8 w-8 mx-auto mb-2 opacity-20" />
-              Real-time event stream will appear here after GATE A verification.
-            </div>
-          </TabsContent>
-
-          <TabsContent value="settings">
-            <div className="text-center py-12 text-muted-foreground text-xs">
-              <SettingsIcon className="h-8 w-8 mx-auto mb-2 opacity-20" />
-              Role-based settings preview available in Phase 2.
-            </div>
-          </TabsContent>
-
-          <TabsContent value="marketing">
-            <div className="text-center py-12 text-muted-foreground text-xs">
-              <TrendingUp className="h-8 w-8 mx-auto mb-2 opacity-20" />
-              Growth & Referral dashboards available in Phase 4.
-            </div>
           </TabsContent>
         </Tabs>
       </div>

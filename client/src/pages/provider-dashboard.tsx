@@ -100,9 +100,14 @@ export default function ProviderDashboard() {
       {
         onSuccess: (res) => {
           qc.invalidateQueries({ queryKey: getGetKycStatusQueryKey() });
+          const isNowVerified = (res as { kycStatus?: string })?.kycStatus === "verified";
           toast({
-            title: "✅ KYC Verified!",
-            description: res.message ?? "Your identity has been verified via DigiLocker.",
+            title: isNowVerified ? "KYC Verified" : "KYC Submitted for Review",
+            description:
+              res.message ??
+              (isNowVerified
+                ? "Your compliance verification is active."
+                : "Your PAN/Aadhaar details have been queued for compliance verification."),
           });
         },
         onError: (err: any) => {
@@ -264,7 +269,7 @@ export default function ProviderDashboard() {
           onRetrySync={handleRetrySync}
         />
 
-        {/* ─── DigiLocker KYC Banner ─── */}
+        {/* ─── KYC Compliance Review Banner ─── */}
         {!kycLoadingEffective && effectiveKycData && effectiveKycData.kycStatus !== "verified" && (
           <Card className="border-2 border-amber-400 dark:border-amber-500 bg-amber-50 dark:bg-amber-950/20 overflow-hidden">
             <CardContent className="p-5 space-y-4">
@@ -274,11 +279,14 @@ export default function ProviderDashboard() {
                 </div>
                 <div>
                   <h3 className="font-bold text-amber-800 dark:text-amber-300 text-sm">
-                    Complete KYC to Start Earning
+                    {effectiveKycData.kycStatus === "pending"
+                      ? "KYC Submission Under Compliance Review"
+                      : "Submit PAN & Aadhaar for KYC Review"}
                   </h3>
                   <p className="text-xs text-amber-700/80 dark:text-amber-400/70 mt-0.5">
-                    Verify your identity via DigiLocker to unlock bidding, receive payments, and get your verified badge.
-                    We&apos;ll create a Razorpay linked account for direct fund transfers.
+                    {effectiveKycData.kycStatus === "pending"
+                      ? "Your submission is queued for admin/compliance verification before full verified-badge activation."
+                      : "Submit your PAN and Aadhaar format details for manual compliance review before milestone payouts."}
                   </p>
                 </div>
               </div>
@@ -319,11 +327,11 @@ export default function ProviderDashboard() {
                 onClick={handleKycVerify}
               >
                 {verifyKyc.isPending ? (
-                  <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Verifying via DigiLocker…</>
+                  <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Submitting for Review…</>
                 ) : isOffline ? (
-                  <><Shield className="h-4 w-4 mr-2" />Reconnect to Verify KYC</>
+                  <><Shield className="h-4 w-4 mr-2" />Reconnect to Submit KYC</>
                 ) : (
-                  <><Shield className="h-4 w-4 mr-2" />Verify KYC (DigiLocker)</>
+                  <><Shield className="h-4 w-4 mr-2" />Submit for Compliance Review</>
                 )}
               </Button>
             </CardContent>
@@ -335,9 +343,9 @@ export default function ProviderDashboard() {
           <div className="flex items-center gap-2.5 p-3 rounded-xl border border-green-300 dark:border-green-700 bg-green-50 dark:bg-green-950/20">
             <ShieldCheck className="h-5 w-5 text-green-600 dark:text-green-400 flex-shrink-0" />
             <div>
-              <span className="text-sm font-semibold text-green-800 dark:text-green-300">KYC Verified</span>
+              <span className="text-sm font-semibold text-green-800 dark:text-green-300">KYC Approved</span>
               <span className="text-xs text-green-700/70 dark:text-green-400/60 ml-2">
-                DigiLocker • {effectiveKycData.kycVerifiedAt ? new Date(effectiveKycData.kycVerifiedAt).toLocaleDateString("en-IN") : ""}
+                Compliance Review • {effectiveKycData.kycVerifiedAt ? new Date(effectiveKycData.kycVerifiedAt).toLocaleDateString("en-IN") : ""}
               </span>
             </div>
             <Badge className="ml-auto bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400 text-xs">

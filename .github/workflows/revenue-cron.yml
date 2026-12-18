@@ -2,27 +2,83 @@ name: Revenue Engine Anti-Sleep & Autonomous Cycle Cron
 
 on:
   schedule:
-    # Runs every 14 minutes to prevent Render free-tier spinning down (cold start prevention)
+    # Runs every 14 minutes to prevent cold starts and refresh public tender ingestion
     - cron: '*/14 * * * *'
   workflow_dispatch:
 
 jobs:
   keep-alive-and-monetize:
-    name: Anti-Sleep Ping & Affiliate Cycle
+    name: Readiness Check & Authenticated Affiliate Cycle
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      - name: Warm Up Backend & Check Health
+      - name: Check Backend Readiness
+        env:
+          RENDER_URL: ${{ secrets.RENDER_API_URL }}
         run: |
-          RENDER_URL="${{ secrets.RENDER_API_URL || 'https://prompt-understander-1.onrender.com' }}"
-          echo "Pinging health endpoint at: $RENDER_URL/api/health"
-          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" --max-time 30 "$RENDER_URL/api/health" || echo "FAIL")
-          echo "$RESPONSE"
+          if [ -z "$RENDER_URL" ]; then
+            echo "ERROR: RENDER_API_URL secret is not configured." >&2
+            exit 1
+          fi
+          TARGET_URL="${RENDER_URL%/}/api/health"
+          echo "Checking readiness at: $TARGET_URL"
+          HTTP_STATUS=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 30 "$TARGET_URL")
+          echo "Health HTTP status: $HTTP_STATUS"
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            cat /tmp/health.json >&2
+            exit 1
+          fi
+          node -e "const d=JSON.parse(require('fs').readFileSync('/tmp/health.json','utf8')); console.log(JSON.stringify({status:d.status,database:d.database,timestamp:d.timestamp}));"
 
-      - name: Trigger Autonomous Affiliate Monetization Cycle
+      - name: Trigger Authenticated Autonomous Affiliate Monetization Cycle
+        env:
+          RENDER_URL: ${{ secrets.RENDER_API_URL }}
+          AFFILIATE_CRON_SECRET: ${{ secrets.AFFILIATE_CRON_SECRET }}
         run: |
-          RENDER_URL="${{ secrets.RENDER_API_URL || 'https://prompt-understander-1.onrender.com' }}"
-          echo "Triggering autonomous affiliate deal cycle at: $RENDER_URL/api/affiliate/autonomous-cycle"
-          RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d '{"channel":"all"}' --max-time 30 "$RENDER_URL/api/affiliate/autonomous-cycle" || echo "FAIL")
-          echo "$RESPONSE"
+          if [ -z "$RENDER_URL" ]; then
+            echo "ERROR: RENDER_API_URL secret is not configured." >&2
+            exit 1
+          fi
+          if [ -z "$AFFILIATE_CRON_SECRET" ] || [ ${#AFFILIATE_CRON_SECRET} -lt 24 ]; then
+            echo "ERROR: AFFILIATE_CRON_SECRET missing or shorter than 24 characters." >&2
+            exit 1
+          fi
+
+          PATH_TO_SIGN="/api/affiliate/autonomous-cycle"
+          TARGET_URL="${RENDER_URL%/}${PATH_TO_SIGN}"
+          CRON_TS=$(date +%s%3N)
+          CRON_SIG=$(node -e "
+            const crypto = require('crypto');
+            const payload = process.env.CRON_TS + ':POST:' + process.env.PATH_TO_SIGN;
+            console.log(crypto.createHmac('sha256', process.env.AFFILIATE_CRON_SECRET).update(payload).digest('hex'));
+          " CRON_TS="$CRON_TS" PATH_TO_SIGN="$PATH_TO_SIGN")
+
+          echo "Triggering authenticated autonomous cycle at: $TARGET_URL"
+          HTTP_STATUS=$(curl -sS -o /tmp/cron.json -w "%{http_code}" \
+            -X POST \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${AFFILIATE_CRON_SECRET}" \
+            -H "X-Cron-Timestamp: ${CRON_TS}" \
+            -H "X-Cron-Signature: ${CRON_SIG}" \
+            -d '{"channel":"all"}' \
+            --max-time 30 \
+            "$TARGET_URL")
+
+          echo "Autonomous cycle HTTP status: $HTTP_STATUS"
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            node -e "try{const d=JSON.parse(require('fs').readFileSync('/tmp/cron.json','utf8'));console.error(JSON.stringify({error:d.error||'Cron failed'}));}catch{console.error('Non-JSON failure response');}"
+            exit 1
+          fi
+
+          node -e "
+            const d = JSON.parse(require('fs').readFileSync('/tmp/cron.json', 'utf8'));
+            console.log(JSON.stringify({
+              success: Boolean(d.success),
+              cycleId: d.cycleId,
+              timestamp: d.timestamp,
+              realTendersHarvested: d.realTendersHarvested,
+              activeTendersCount: d.activeTendersCount,
+              broadcastsCount: d.broadcastsCount,
+            }));
+          "

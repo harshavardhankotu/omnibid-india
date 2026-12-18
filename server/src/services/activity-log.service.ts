@@ -1,6 +1,11 @@
 import { eq, asc } from "drizzle-orm";
 import { isAdminIdentity } from "../lib/security.js";
 import {
+  evaluateBidPrivacyForViewer,
+  extractAuctionRules,
+  formatSealedBidderAlias,
+} from "../lib/auction-integrity.js";
+import {
   db,
   requirementsTable,
   bidsTable,
@@ -118,22 +123,42 @@ export async function getRequirementActivityLog(
     .where(eq(bidsTable.requirementId, requirementId))
     .orderBy(asc(bidsTable.createdAt));
 
-  const isTwoEnvelope = requirement.bidType === "two_envelope";
   const isAdminViewer = isAdminIdentity(viewer);
+  const rules = extractAuctionRules(requirement.customData);
+  const isSealedUnrevealed =
+    requirement.auctionType === "sealed" && !Boolean(requirement.sealedRevealed);
+  const isAuctionStillLive =
+    requirement.status === "open" &&
+    new Date(requirement.auctionEndsAt).getTime() > Date.now();
+
+  const aliasByProviderId = new Map<string, string>();
+  for (const b of bids) {
+    if (!aliasByProviderId.has(b.providerId)) {
+      aliasByProviderId.set(b.providerId, formatSealedBidderAlias(aliasByProviderId.size));
+    }
+  }
 
   let runningLowest: number | null = null;
 
   for (const b of bids) {
-    const providerName = await getUserName(b.providerId);
-    const isMyBid = viewer?.userId === b.providerId;
+    const rawProviderName = await getUserName(b.providerId);
+    const privacy = evaluateBidPrivacyForViewer({
+      requirement,
+      bid: b,
+      viewerUserId: viewer?.userId,
+      isAdminViewer,
+    });
+    const providerDisplayName = privacy.maskIdentity
+      ? (aliasByProviderId.get(b.providerId) ?? "Sealed Bidder")
+      : rawProviderName;
     const isApproved = b.status === "envelope_a_approved" || b.status === "accepted";
-    const hideFinancial = isTwoEnvelope && !isMyBid && !isApproved && !isAdminViewer;
+    const hideFinancial = privacy.hideFinancial;
     const numericBid = Number(b.bidAmount);
 
     const syntheticBidId = `bid-placed-${b.id}`;
     if (!runtimeIds.has(syntheticBidId)) {
       let capturedL1 = false;
-      if (!hideFinancial && (b.status === "active" || isApproved) && numericBid > 0) {
+      if (!hideFinancial && !isSealedUnrevealed && (b.status === "active" || isApproved) && numericBid > 0) {
         if (runningLowest === null || numericBid < runningLowest) {
           runningLowest = numericBid;
           capturedL1 = true;
@@ -146,16 +171,20 @@ export async function getRequirementActivityLog(
         category: "bids",
         type: capturedL1 ? "bid_l1_captured" : "bid_placed",
         title: hideFinancial
-          ? "Technical Bid Submitted (Envelope A)"
+          ? isSealedUnrevealed
+            ? "Sealed Bid Submitted"
+            : "Technical Bid Submitted (Envelope A)"
           : capturedL1
           ? "New L1 Lowest Bid Placed"
           : "Bid Submitted",
         description: hideFinancial
-          ? `Technical proposal uploaded (${b.estimatedCompletion}). Financial quote remains sealed pending review.`
+          ? isSealedUnrevealed
+            ? `Sealed offer submitted (${b.estimatedCompletion}). Pricing stays confidential until reveal.`
+            : `Technical proposal uploaded (${b.estimatedCompletion}). Financial quote remains sealed pending review.`
           : `Quoted ₹${numericBid.toLocaleString("en-IN")} · Est. completion: ${b.estimatedCompletion}${
               capturedL1 ? " — captured L1 lowest position" : ""
             }.`,
-        actorName: providerName,
+        actorName: providerDisplayName,
         actorRole: "Contractor",
         amountInr: hideFinancial ? null : numericBid,
         statusFrom: null,
@@ -174,10 +203,10 @@ export async function getRequirementActivityLog(
         category: "status",
         type: "envelope_a_approved",
         title: "Technical Bid Approved & Price Revealed",
-        description: `${providerName}'s Envelope A technical portfolio was approved by the buyer.`,
+        description: `${providerDisplayName}'s Envelope A technical portfolio was approved by the buyer.`,
         actorName: buyerName,
         actorRole: "Buyer",
-        amountInr: numericBid,
+        amountInr: isSealedUnrevealed && !isAdminViewer ? null : numericBid,
         statusFrom: "envelope_a_pending",
         statusTo: "envelope_a_approved",
         timestamp: new Date(b.createdAt.getTime() + 1000).toISOString(),
@@ -191,8 +220,8 @@ export async function getRequirementActivityLog(
         category: "bids",
         type: "bid_withdrawn",
         title: "Bid Withdrawn",
-        description: `${providerName} withdrew their bid from this auction.`,
-        actorName: providerName,
+        description: `${providerDisplayName} withdrew their bid from this auction.`,
+        actorName: providerDisplayName,
         actorRole: "Contractor",
         amountInr: hideFinancial ? null : numericBid,
         statusFrom: "active",
@@ -208,7 +237,7 @@ export async function getRequirementActivityLog(
         category: "status",
         type: "bid_accepted",
         title: "Winning Bid Awarded",
-        description: `${buyerName} accepted ${providerName}'s bid of ₹${numericBid.toLocaleString("en-IN")}.`,
+        description: `${buyerName} accepted ${providerDisplayName}'s bid of ₹${numericBid.toLocaleString("en-IN")}.`,
         actorName: buyerName,
         actorRole: "Buyer",
         amountInr: numericBid,
@@ -402,6 +431,8 @@ export async function getRequirementActivityLog(
       (viewer.userId === requirement.buyerId ||
         negotiations.some((n) => n.providerId === viewer.userId)));
 
+  const shouldRedactRuntimeBids = !isAdminViewer && (isSealedUnrevealed || (rules.sealedLiveIdentities && isAuctionStillLive));
+
   for (const rt of runtimeEvents) {
     if (rt.category === "negotiations" && !canSeeAnyNegotiation) {
       events.push({
@@ -422,6 +453,23 @@ export async function getRequirementActivityLog(
             : "Parties exchanged a message in the negotiation room.",
         actorName: rt.actorRole === "Buyer" ? "Buyer" : "Shortlisted Contractor",
         amountInr: null,
+      });
+      continue;
+    }
+    if (shouldRedactRuntimeBids && (rt.category === "bids" || rt.type === "auction_extended")) {
+      const maskActor = rules.sealedLiveIdentities && isAuctionStillLive && rt.actorRole === "Contractor";
+      events.push({
+        ...rt,
+        title: isSealedUnrevealed
+          ? rt.type === "auction_extended"
+            ? "Auction Deadline Extended"
+            : "Sealed Bid Activity"
+          : rt.title,
+        description: isSealedUnrevealed
+          ? "Confidential sealed bid activity recorded; financial details remain hidden until reveal."
+          : rt.description.replace(/₹[\d,.]+/g, "₹[Sealed]"),
+        actorName: maskActor ? "Sealed Bidder" : rt.actorName,
+        amountInr: isSealedUnrevealed ? null : rt.amountInr,
       });
       continue;
     }

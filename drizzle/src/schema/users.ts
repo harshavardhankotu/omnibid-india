@@ -19,6 +19,7 @@ export const userRoleEnum = pgEnum("user_role", [
   "enterprise_buyer",
   "solo_provider",
   "agency_provider",
+  "admin",
 ]);
 
 export const kycStatusEnum = pgEnum("kyc_status", [
@@ -33,15 +34,23 @@ export const usersTable = pgTable("users", {
   isProfileComplete: boolean("is_profile_complete").notNull().default(false),
   email: text("email").notNull().unique(),
   phone: text("phone"),
-  passwordHash: text("password_hash").notNull(),
+  passwordHash: text("password_hash").notNull().default(""),
   role: userRoleEnum("role").notNull().default("retail_buyer"),
   city: text("city"),
   state: text("state"),
+  stateCode: text("state_code").notNull().default("29"),
+  entityType: text("entity_type").notNull().default("individual"),
+  gstin: text("gstin"),
+  panNumber: text("pan_number"),
+  aadhaarVaultRef: text("aadhaar_vault_ref"),
   pincode: text("pincode"),
   avatarUrl: text("avatar_url"),
   trustScore: integer("trust_score").notNull().default(0),
   isVerified: boolean("is_verified").notNull().default(false),
   aadhaarVerified: boolean("aadhaar_verified").notNull().default(false),
+  digilockerVerified: boolean("digilocker_verified").notNull().default(false),
+  subscriptionTier: text("subscription_tier").notNull().default("free").$type<"free" | "pro">(),
+  proExpiresAt: timestamp("pro_expires_at", { withTimezone: true }),
   gstNumber: text("gst_number"),
   crewSize: integer("crew_size").default(1),
   benchAvailableFrom: text("bench_available_from"),
@@ -62,8 +71,6 @@ export const usersTable = pgTable("users", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
-
-
 export const insertUserSchema = createInsertSchema(usersTable).omit({
   id: true,
   createdAt: true,
@@ -74,3 +81,4 @@ export const insertUserSchema = createInsertSchema(usersTable).omit({
 });
 export type InsertUser = z.infer<typeof insertUserSchema>;
 export type User = typeof usersTable.$inferSelect;
+export type NewUser = typeof usersTable.$inferInsert;

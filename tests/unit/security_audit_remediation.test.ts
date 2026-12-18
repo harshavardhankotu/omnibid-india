@@ -93,26 +93,28 @@ describe("Security Audit Remediation — Critical, High & Business Logic Hardeni
         role: "provider",
         name: "Audit Contractor",
         email: `prov_${providerId.slice(0, 6)}@test.in`,
-        razorpay_account_id: "acc_verified_live_contractor_001",
-        entity_type: "company",
+        razorpayLinkedAccountId: "acc_verified_live_contractor_001",
+        entityType: "company",
       },
     ]);
     await serverDb.insert(srvRequirements).values({
       id: reqId,
-      buyer_id: buyerId,
+      buyerId,
       title: "RCC Drainage Package",
       sector: "Construction",
       budget: "100000.00",
+      maxBudget: "100000.00",
       timeline: "60 days",
       status: "open",
     });
     await serverDb.insert(srvBids).values({
       id: bidId,
-      requirement_id: reqId,
-      provider_id: providerId,
-      proposal_text: "Complete 3-stage RCC work",
-      bid_amount: "100000.00",
-      milestone_count: 3,
+      requirementId: reqId,
+      providerId,
+      proposalText: "Complete 3-stage RCC work",
+      message: "Complete 3-stage RCC work",
+      bidAmount: "100000.00",
+      milestoneCount: 3,
       status: "pending",
     });
 
@@ -562,24 +564,36 @@ describe("Security Audit Remediation — Critical, High & Business Logic Hardeni
       });
 
       const srvEscrowId = crypto.randomUUID();
-      await serverDb.insert(srvRequirements).values({
-        id: reqId,
-        buyer_id: buyerId,
-        title: "Sealed Civil Drainage Bid Test",
-        sector: "Construction",
-        budget: "500000.00",
-        timeline: "30 days",
-        status: "in_escrow",
-      });
-      await serverDb.insert(srvBids).values({
-        id: bidAId,
-        requirement_id: reqId,
-        provider_id: providerAId,
-        proposal_text: "Work",
-        bid_amount: "410000.00",
-        milestone_count: 2,
-        status: "accepted",
-      });
+      await serverDb
+        .insert(srvRequirements)
+        .values({
+          id: reqId,
+          buyerId,
+          title: "Sealed Civil Drainage Bid Test",
+          sector: "Construction",
+          budget: "500000.00",
+          maxBudget: "500000.00",
+          timeline: "30 days",
+          status: "in_escrow",
+        })
+        .onConflictDoNothing();
+      await serverDb
+        .update(srvRequirements)
+        .set({ status: "in_escrow" })
+        .where(eq(srvRequirements.id, reqId));
+      await serverDb
+        .insert(srvBids)
+        .values({
+          id: bidAId,
+          requirementId: reqId,
+          providerId: providerAId,
+          proposalText: "Work",
+          message: "Work",
+          bidAmount: "410000.00",
+          milestoneCount: 2,
+          status: "accepted",
+        })
+        .onConflictDoNothing();
       await serverDb.insert(srvEscrows).values({
         id: srvEscrowId,
         requirement_id: reqId,

@@ -1,8 +1,8 @@
 import { Router, type IRouter } from "express";
-import { eq, count, sum, desc, sql } from "drizzle-orm";
+import { eq, count, sum, desc, sql, inArray } from "drizzle-orm";
 import {
   db, usersTable, requirementsTable, bidsTable, categoriesTable,
-  disputesTable, paymentsTable, analyticsEventsTable,
+  disputesTable, paymentsTable, analyticsEventsTable, complianceVaultTable,
 } from "@omnibid/db";
 import { requireAuth, requireAdmin } from "../middlewares/auth";
 import { z } from "zod";
@@ -99,6 +99,10 @@ router.get("/admin/users", requireAuth, requireAdmin, async (req, res): Promise<
     role: usersTable.role,
     city: usersTable.city,
     isVerified: usersTable.isVerified,
+    aadhaarVerified: usersTable.aadhaarVerified,
+    kycStatus: usersTable.kycStatus,
+    panNumber: usersTable.panNumber,
+    gstNumber: usersTable.gstNumber,
     trustScore: usersTable.trustScore,
     omniScore: usersTable.omniScore,
     createdAt: usersTable.createdAt,
@@ -106,22 +110,104 @@ router.get("/admin/users", requireAuth, requireAdmin, async (req, res): Promise<
     .orderBy(desc(usersTable.createdAt))
     .limit(limit).offset(offset);
 
+  const userIds = users.map((u) => u.id);
+  const vaults: Array<typeof complianceVaultTable.$inferSelect> =
+    userIds.length > 0
+      ? await db
+          .select()
+          .from(complianceVaultTable)
+          .where(inArray(complianceVaultTable.userId, userIds))
+      : [];
+  const vaultByUserId = new Map<string, typeof complianceVaultTable.$inferSelect>(
+    vaults.map((v) => [v.userId, v])
+  );
+
   const [total] = await db.select({ count: count() }).from(usersTable);
-  res.json({ users: users.map(u => ({ ...u, createdAt: u.createdAt.toISOString() })), total: Number(total?.count ?? 0), page, pages: Math.ceil(Number(total?.count ?? 0) / limit) });
+  res.json({
+    users: users.map((u) => {
+      const vault = vaultByUserId.get(u.id);
+      return {
+        ...u,
+        panNumber: vault?.panNumber ?? u.panNumber ?? null,
+        gstNumber: vault?.gstNumber ?? u.gstNumber ?? null,
+        aadhaarStatus: vault?.aadhaarStatus ?? (u.aadhaarVerified ? "verified" : "pending"),
+        mcaRegistration: vault?.mcaRegistration ?? null,
+        insuranceUploadUrl: vault?.insuranceUploadUrl ?? null,
+        isEmpanelled: vault?.isEmpanelled ?? false,
+        createdAt: u.createdAt.toISOString(),
+      };
+    }),
+    total: Number(total?.count ?? 0),
+    page,
+    pages: Math.ceil(Number(total?.count ?? 0) / limit),
+  });
 });
 
-// Update user trust score / verification
+// Update user trust score / verification & KYC compliance status
 router.put("/admin/users/:id", requireAuth, requireAdmin, async (req, res): Promise<void> => {
   const parsed = z.object({
     isVerified: z.boolean().optional(),
+    aadhaarVerified: z.boolean().optional(),
+    kycStatus: z.enum(["pending", "verified", "rejected"]).optional(),
     trustScore: z.number().min(0).max(100).optional(),
     omniScore: z.number().min(0).max(1000).optional(),
   }).safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
-  const [updated] = await db.update(usersTable).set(parsed.data).where(eq(usersTable.id, String(req.params.id))).returning();
+  const userId = String(req.params.id);
+  const updateData: Partial<typeof usersTable.$inferInsert> = {};
+  if (parsed.data.isVerified !== undefined) updateData.isVerified = parsed.data.isVerified;
+  if (parsed.data.trustScore !== undefined) updateData.trustScore = parsed.data.trustScore;
+  if (parsed.data.omniScore !== undefined) updateData.omniScore = parsed.data.omniScore;
+
+  const resolvedKycStatus =
+    parsed.data.kycStatus ??
+    (parsed.data.aadhaarVerified === true ? "verified" : parsed.data.aadhaarVerified === false ? "pending" : undefined);
+
+  if (parsed.data.aadhaarVerified !== undefined) {
+    updateData.aadhaarVerified = parsed.data.aadhaarVerified;
+  } else if (resolvedKycStatus !== undefined) {
+    updateData.aadhaarVerified = resolvedKycStatus === "verified";
+  }
+
+  if (resolvedKycStatus !== undefined) {
+    updateData.kycStatus = resolvedKycStatus;
+    if (resolvedKycStatus === "verified") {
+      updateData.kycVerifiedAt = new Date();
+    }
+  }
+
+  const [updated] = await db.update(usersTable).set(updateData).where(eq(usersTable.id, userId)).returning();
   if (!updated) { res.status(404).json({ error: "User not found" }); return; }
-  res.json({ id: updated.id, name: updated.name, isVerified: updated.isVerified, trustScore: updated.trustScore, omniScore: updated.omniScore });
+
+  if (resolvedKycStatus !== undefined) {
+    const vaultAadhaarStatus = resolvedKycStatus === "verified" ? "verified" : "pending";
+    const [existingVault] = await db
+      .select()
+      .from(complianceVaultTable)
+      .where(eq(complianceVaultTable.userId, userId));
+    if (existingVault) {
+      await db
+        .update(complianceVaultTable)
+        .set({ aadhaarStatus: vaultAadhaarStatus, updatedAt: new Date() })
+        .where(eq(complianceVaultTable.userId, userId));
+    } else {
+      await db.insert(complianceVaultTable).values({
+        userId,
+        aadhaarStatus: vaultAadhaarStatus,
+      });
+    }
+  }
+
+  res.json({
+    id: updated.id,
+    name: updated.name,
+    isVerified: updated.isVerified,
+    aadhaarVerified: updated.aadhaarVerified,
+    kycStatus: updated.kycStatus,
+    trustScore: updated.trustScore,
+    omniScore: updated.omniScore,
+  });
 });
 
 export default router;

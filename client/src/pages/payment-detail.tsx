@@ -23,6 +23,7 @@ import { useAuth } from "@/lib/auth";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { uploadFile } from "@/lib/storage";
+import { extractMilestones } from "@/lib/auction-integrity";
 import { ContractFeedback } from "@/components/contract-feedback";
 import { QrScannerModal } from "@/components/qr-scanner-modal";
 import {
@@ -107,6 +108,9 @@ export default function PaymentDetail() {
   const platformFeeAmount = Math.round(bidAmount * 0.02);
   const payTotal = bidAmount + platformFeeAmount;
 
+  const configuredMilestones = extractMilestones(req?.customData);
+  const configuredMilestonesCount = Math.max(1, Math.min(10, configuredMilestones.length));
+
   const handlePay = async () => {
     if (!winningBidId) return;
 
@@ -128,7 +132,7 @@ export default function PaymentDetail() {
           bidId: winningBidId,
           mobilizationAdvancePct: mobPct,
           upiId: upiId || undefined,
-          totalMilestones: 1,
+          totalMilestones: configuredMilestonesCount,
         },
       },
       {
@@ -195,7 +199,14 @@ export default function PaymentDetail() {
           });
           rzp.open();
         },
-        onError: () => toast({ title: "Failed to initiate payment intent", variant: "destructive" }),
+        onError: (err: unknown) => {
+          const apiErr = err as { data?: { error?: string }; message?: string };
+          toast({
+            title: "Payment order failed",
+            description: apiErr?.data?.error || (err instanceof Error ? err.message : "Failed to initiate payment order."),
+            variant: "destructive",
+          });
+        },
       }
     );
   };
@@ -220,7 +231,14 @@ export default function PaymentDetail() {
           qc.invalidateQueries({ queryKey: getGetPaymentQueryKey(requirementId) });
           toast({ title: "Work proof submitted!", description: "Waiting for buyer approval." });
         },
-        onError: () => toast({ title: "Failed to submit proof", variant: "destructive" }),
+        onError: (err: unknown) => {
+          const apiErr = err as { data?: { error?: string }; message?: string };
+          toast({
+            title: "Failed to submit proof",
+            description: apiErr?.data?.error || (err instanceof Error ? err.message : "Unable to submit milestone proof."),
+            variant: "destructive",
+          });
+        },
       }
     );
   };
@@ -490,7 +508,7 @@ export default function PaymentDetail() {
                     <Receipt className="h-4 w-4" />
                     Work Proofs & Milestones
                   </CardTitle>
-                  {isProvider && payment.escrowStatus !== "released" && (
+                  {isProvider && (payment.escrowStatus === "held" || payment.escrowStatus === "in_progress") && (
                     <Button
                       size="sm"
                       variant="outline"

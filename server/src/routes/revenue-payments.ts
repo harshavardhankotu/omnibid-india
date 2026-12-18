@@ -13,6 +13,8 @@ import {
   isConfiguredSecret,
   verifyHmacSha256TimingSafe,
 } from "../lib/security.js";
+import { calculateUnifiedTaxAndEscrow, calculateUnifiedTds } from "../lib/gstin-tds.js";
+import { LedgerService } from "../services/ledger.service.js";
 
 const router: IRouter = Router();
 
@@ -49,24 +51,16 @@ const CreateOrderSchema = z
   );
 
 /**
- * Helper to resolve TDS rate estimate under Section 194C (NEEDS PROFESSIONAL REVIEW):
- * If 4th char of PAN is 'C', 2% corporate TDS, otherwise 1% individual TDS.
+ * Resolves TDS rate via the canonical integer-paise Section 194C/194J engine (NEEDS PROFESSIONAL REVIEW).
  */
 export function calculate194CTdsRate(sellerGstinOrPan?: string): number {
-  if (!sellerGstinOrPan) return 0.01;
-  const clean = sellerGstinOrPan.trim().toUpperCase();
-
-  if (clean.length === 15) {
-    if (clean.charAt(5) === "C") return 0.02;
-    return 0.01;
-  }
-
-  if (clean.length >= 4) {
-    if (clean.charAt(3) === "C") return 0.02;
-    return 0.01;
-  }
-
-  return 0.01;
+  const res = calculateUnifiedTds({
+    bidAmountInr: 100000, // above ₹30k threshold to inspect rate tier
+    sector: "Construction",
+    vendorEntityType: "individual",
+    gstinOrPan: sellerGstinOrPan || null,
+  });
+  return res.tdsRate;
 }
 
 /**
@@ -115,7 +109,7 @@ async function handleCreateOrder(req: Request, res: Response): Promise<void> {
         res.status(404).json({ error: "Requirement not found" });
         return;
       }
-      if (reqRecord.buyer_id !== userId && !isAdminIdentity(req.user)) {
+      if (reqRecord.buyerId !== userId && !isAdminIdentity(req.user)) {
         res.status(403).json({ error: "Only the requirement buyer can initiate a milestone payment order" });
         return;
       }
@@ -123,22 +117,33 @@ async function handleCreateOrder(req: Request, res: Response): Promise<void> {
       const [bidRecord] = await db
         .select()
         .from(bids)
-        .where(and(eq(bids.id, bidId), eq(bids.requirement_id, requirementId)));
+        .where(and(eq(bids.id, bidId), eq(bids.requirementId, requirementId)));
       if (!bidRecord) {
         res.status(404).json({ error: "Persisted bid record not found for this requirement" });
         return;
       }
 
-      const persistedBidAmount = Number(bidRecord.bid_amount || bidRecord.amount_inr || 0);
+      const persistedBidAmount = Number(bidRecord.bidAmount || bidRecord.amountInr || 0);
       if (!Number.isFinite(persistedBidAmount) || persistedBidAmount <= 0) {
         res.status(400).json({ error: "Invalid persisted bid amount" });
         return;
       }
 
-      grossAmountPaise = Math.round(persistedBidAmount * 100);
-      platformFeePaise = Math.round((grossAmountPaise * 200) / 10000); // 2%
-      const tdsRateBps = calculate194CTdsRate(sellerGstinOrPan) === 0.02 ? 200 : 100;
-      tdsPaise = grossAmountPaise > 3000000 ? Math.round((grossAmountPaise * tdsRateBps) / 10000) : 0;
+      const [buyerRecord] = await db.select().from(users).where(eq(users.id, reqRecord.buyerId));
+      const [providerRecord] = await db.select().from(users).where(eq(users.id, bidRecord.providerId));
+      const taxCalc = calculateUnifiedTaxAndEscrow({
+        bidAmountInr: persistedBidAmount,
+        sector: reqRecord.sector || "Construction",
+        vendorEntityType: providerRecord?.entityType || "individual",
+        providerGstinOrPan: sellerGstinOrPan || providerRecord?.gstin || providerRecord?.panNumber || null,
+        buyerStateCode: buyerRecord?.stateCode || null,
+        providerStateCode: providerRecord?.stateCode || null,
+        includePlatformGstInBuyerPayable: false,
+      });
+
+      grossAmountPaise = taxCalc.bidPaise;
+      platformFeePaise = taxCalc.platformFeePaise;
+      tdsPaise = taxCalc.tds.tdsPaise;
       netSettlementPaise = Math.max(0, grossAmountPaise - platformFeePaise - tdsPaise);
     }
 
@@ -275,8 +280,8 @@ async function handleVerifyCheckout(req: Request, res: Response): Promise<void> 
       await db
         .update(users)
         .set({
-          subscription_tier: "pro",
-          pro_expires_at: proExpiresAt,
+          subscriptionTier: "pro",
+          proExpiresAt,
         })
         .where(eq(users.id, txn.user_id));
     } else if (txn.type === "escrow_deposit" && txn.requirement_id) {
@@ -284,6 +289,15 @@ async function handleVerifyCheckout(req: Request, res: Response): Promise<void> 
         .update(requirements)
         .set({ status: "in_escrow" })
         .where(eq(requirements.id, txn.requirement_id));
+
+      await LedgerService.recordEscrowHoldJournal({
+        journalId: `hold:revtxn:${txn.id}`,
+        requirementId: txn.requirement_id,
+        bidAmountPaise: Math.max(0, Number(txn.gross_amount_paise) - Number(txn.platform_fee_paise)),
+        platformFeePaise: Number(txn.platform_fee_paise),
+        tdsWithheldPaise: Number(txn.tds_194c_paise),
+        metadata: { revenueTransactionId: txn.id, razorpayPaymentId },
+      });
     }
 
     res.status(200).json({ success: true, message: "Payment verified successfully" });
@@ -408,8 +422,8 @@ async function handleVerifyWebhook(req: Request, res: Response): Promise<void> {
           await db
             .update(users)
             .set({
-              subscription_tier: "pro",
-              pro_expires_at: proExpiresAt,
+              subscriptionTier: "pro",
+              proExpiresAt,
             })
             .where(eq(users.id, txn.user_id));
         } else if (txn.type === "escrow_deposit" && txn.requirement_id) {
@@ -417,6 +431,15 @@ async function handleVerifyWebhook(req: Request, res: Response): Promise<void> {
             .update(requirements)
             .set({ status: "in_escrow" })
             .where(eq(requirements.id, txn.requirement_id));
+
+          await LedgerService.recordEscrowHoldJournal({
+            journalId: `hold:revtxn:${txn.id}`,
+            requirementId: txn.requirement_id,
+            bidAmountPaise: Math.max(0, Number(txn.gross_amount_paise) - Number(txn.platform_fee_paise)),
+            platformFeePaise: Number(txn.platform_fee_paise),
+            tdsWithheldPaise: Number(txn.tds_194c_paise),
+            metadata: { revenueTransactionId: txn.id, razorpayPaymentId: paymentId },
+          });
         }
       }
     }
@@ -479,12 +502,12 @@ async function handleGenerateUpiQr(req: Request, res: Response): Promise<void> {
       const [bidRecord] = await db
         .select()
         .from(bids)
-        .where(and(eq(bids.id, bidId), eq(bids.requirement_id, requirementId)));
+        .where(and(eq(bids.id, bidId), eq(bids.requirementId, requirementId)));
       if (!bidRecord) {
         res.status(404).json({ error: "Persisted bid record not found" });
         return;
       }
-      amountPaise = Math.round(Number(bidRecord.bid_amount || bidRecord.amount_inr || 0) * 100);
+      amountPaise = Math.round(Number(bidRecord.bidAmount || bidRecord.amountInr || 0) * 100);
       if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
         res.status(400).json({ error: "Invalid persisted bid amount" });
         return;
@@ -652,7 +675,7 @@ async function handleGetLeadUnlocked(req: Request, res: Response): Promise<void>
       const [r] = await db.select().from(requirements).where(eq(requirements.id, requirementId));
       reqRecord = r;
       if (reqRecord) {
-        const [b] = await db.select().from(users).where(eq(users.id, reqRecord.buyer_id));
+        const [b] = await db.select().from(users).where(eq(users.id, reqRecord.buyerId));
         buyer = b;
       }
     } catch {}

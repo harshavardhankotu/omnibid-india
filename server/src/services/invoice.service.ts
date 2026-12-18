@@ -3,6 +3,11 @@ import { Response } from "express";
 import { eq, sql } from "drizzle-orm";
 import { db } from "../db/connection.js";
 import { invoice_sequences } from "../db/schema.js";
+import {
+  calculateGstSplitPaise,
+  rupeesToPaise,
+  TAX_PROFESSIONAL_REVIEW_DISCLAIMER,
+} from "../lib/gstin-tds.js";
 
 export interface InvoiceData {
   invoiceNumber: string;
@@ -39,28 +44,32 @@ export function getCurrentFinancialYear(date: Date = new Date()): string {
   const month = date.getMonth(); // 0-11 (April is 3)
   const fullYear = date.getFullYear();
   if (month >= 3) {
-    // April to December
     const nextYearShort = String(fullYear + 1).slice(-2);
     return `${fullYear}-${nextYearShort}`;
   } else {
-    // January to March
     const currentYearShort = String(fullYear).slice(-2);
     return `${fullYear - 1}-${currentYearShort}`;
   }
 }
 
 /**
- * Resolves Place of Supply (POS) and Tax Treatment
- * Intra-State (Provider state == Buyer state): 9% CGST + 9% SGST
- * Inter-State (Provider state != Buyer state): 18% IGST
+ * Resolves Place of Supply (POS) and Tax Treatment using canonical GST rules (IGST vs CGST+SGST vs CGST+UTGST).
  */
 export function resolvePlaceOfSupply(providerStateCode: string, buyerStateCode: string) {
-  const isInterState = providerStateCode.trim() !== buyerStateCode.trim();
+  const split = calculateGstSplitPaise({
+    baseAmountPaise: 10000, // 100.00 unit base to derive exact component rates
+    supplierStateCode: providerStateCode,
+    recipientStateCode: buyerStateCode,
+    rateBps: 1800,
+  });
   return {
-    isInterState,
-    cgstRate: isInterState ? 0 : 0.09,
-    sgstRate: isInterState ? 0 : 0.09,
-    igstRate: isInterState ? 0.18 : 0,
+    isInterState: split.isInterState,
+    isUtgst: split.isUtgst,
+    taxType: split.taxType,
+    cgstRate: split.isInterState ? 0 : 0.09,
+    sgstRate: split.isInterState || split.isUtgst ? 0 : 0.09,
+    utgstRate: !split.isInterState && split.isUtgst ? 0.09 : 0,
+    igstRate: split.isInterState ? 0.18 : 0,
     totalGstRate: 0.18,
   };
 }
@@ -86,43 +95,33 @@ export class InvoiceService {
   static async getNextSequentialInvoiceNumber(financialYear?: string): Promise<string> {
     const fy = financialYear || getCurrentFinancialYear();
 
-    try {
-      return await db.transaction(async (tx) => {
-        // Ensure initial sequence record exists for this FY
-        await tx
-          .insert(invoice_sequences)
-          .values({
-            financial_year: fy,
-            last_sequence: 0,
-          })
-          .onConflictDoNothing();
+    return await db.transaction(async (tx) => {
+      await tx
+        .insert(invoice_sequences)
+        .values({
+          financial_year: fy,
+          last_sequence: 0,
+        })
+        .onConflictDoNothing();
 
-        // Row-level lock on sequence counter
-        const rowsResult = await tx.execute(
-          sql`SELECT last_sequence FROM invoice_sequences WHERE financial_year = ${fy} FOR UPDATE`
-        );
+      const rowsResult = await tx.execute(
+        sql`SELECT last_sequence FROM invoice_sequences WHERE financial_year = ${fy} FOR UPDATE`
+      );
 
-        const currentSeq = Number(rowsResult.rows[0]?.last_sequence ?? 0);
-        const nextSeq = currentSeq + 1;
+      const currentSeq = Number(rowsResult.rows[0]?.last_sequence ?? 0);
+      const nextSeq = currentSeq + 1;
 
-        // Atomically increment sequence counter
-        await tx
-          .update(invoice_sequences)
-          .set({
-            last_sequence: nextSeq,
-            updated_at: new Date(),
-          })
-          .where(eq(invoice_sequences.financial_year, fy));
+      await tx
+        .update(invoice_sequences)
+        .set({
+          last_sequence: nextSeq,
+          updated_at: new Date(),
+        })
+        .where(eq(invoice_sequences.financial_year, fy));
 
-        const paddedSeq = String(nextSeq).padStart(4, "0");
-        return `OB/${fy}/${paddedSeq}`;
-      });
-    } catch (err) {
-      console.warn("Database sequential invoice lock fallback triggered:", err);
-      // Deterministic memory fallback for non-connected test environments
-      const timestampSeq = String(Date.now()).slice(-4);
-      return `OB/${fy}/${timestampSeq}`;
-    }
+      const paddedSeq = String(nextSeq).padStart(4, "0");
+      return `OB/${fy}/${paddedSeq}`;
+    });
   }
 
   /**
@@ -135,6 +134,25 @@ export class InvoiceService {
     res.setHeader("Content-Disposition", `inline; filename="Invoice_${data.invoiceNumber.replace(/\//g, "_")}.pdf"`);
 
     doc.pipe(res);
+
+    const basePaise = rupeesToPaise(data.baseAmount);
+    const tdsPaise = rupeesToPaise(data.tdsDeducted);
+    const gstSplit = calculateGstSplitPaise({
+      baseAmountPaise: basePaise,
+      supplierStateCode: data.provider.stateCode || "29",
+      recipientStateCode: data.buyer.stateCode || data.posStateCode || "29",
+      forceInterState: data.isInterState,
+      rateBps: 1800,
+    });
+
+    const base = basePaise / 100;
+    const cgst = gstSplit.cgstPaise / 100;
+    const sgst = gstSplit.sgstPaise / 100;
+    const utgst = gstSplit.utgstPaise / 100;
+    const igst = gstSplit.igstPaise / 100;
+    const totalTax = gstSplit.totalGstPaise / 100;
+    const grossTotal = (basePaise + gstSplit.totalGstPaise) / 100;
+    const netPayable = Math.max(0, basePaise + gstSplit.totalGstPaise - tdsPaise) / 100;
 
     // Header & Branding
     doc.fillColor("#1E293B").fontSize(20).text("OMNIBID INDIA ESCROW PLATFORM", { align: "left" });
@@ -149,7 +167,12 @@ export class InvoiceService {
     doc.text(`Invoice Date: ${data.invoiceDate}`, 50, metaY + 16);
     doc.text(`SAC Code: ${data.sacCode} (${data.sacCode === "9954" ? "Civil Works Contract" : "IT / Professional Consultancy"})`, 260, metaY);
     doc.text(`Place of Supply: ${data.posStateCode || (data.buyer.stateCode || "29")}`, 260, metaY + 16);
-    doc.text(`Supply Type: ${data.isInterState ? "Inter-State (IGST 18%)" : "Intra-State (CGST 9% + SGST 9%)"}`, 50, metaY + 32);
+    const supplyLabel = gstSplit.isInterState
+      ? "Inter-State (IGST 18%)"
+      : gstSplit.isUtgst
+        ? "Intra-UT (CGST 9% + UTGST 9%)"
+        : "Intra-State (CGST 9% + SGST 9%)";
+    doc.text(`Supply Type: ${supplyLabel}`, 50, metaY + 32);
     doc.moveDown(4.5);
 
     // Buyer & Provider Details
@@ -169,23 +192,6 @@ export class InvoiceService {
     doc.text(`GSTIN: ${data.buyer.gstin || "URP (Unregistered Person)"}`, 300, partiesY + 58);
 
     doc.moveDown(5);
-
-    // Tax Math Calculations
-    const base = data.baseAmount;
-    let cgst = 0;
-    let sgst = 0;
-    let igst = 0;
-
-    if (data.isInterState) {
-      igst = Math.round(base * 0.18 * 100) / 100; // 18% IGST
-    } else {
-      cgst = Math.round(base * 0.09 * 100) / 100; // 9% CGST
-      sgst = Math.round(base * 0.09 * 100) / 100; // 9% SGST
-    }
-
-    const totalTax = igst + cgst + sgst;
-    const grossTotal = base + totalTax;
-    const netPayable = grossTotal - data.tdsDeducted;
 
     // Line Items Table
     const tableTop = doc.y + 10;
@@ -213,8 +219,11 @@ export class InvoiceService {
     };
 
     drawSummaryRow("Taxable Base Value:", `Rs. ${base.toFixed(2)}`);
-    if (data.isInterState) {
+    if (gstSplit.isInterState) {
       drawSummaryRow("Integrated GST (IGST 18%):", `Rs. ${igst.toFixed(2)}`);
+    } else if (gstSplit.isUtgst) {
+      drawSummaryRow("Central GST (CGST 9%):", `Rs. ${cgst.toFixed(2)}`);
+      drawSummaryRow("Union Territory GST (UTGST 9%):", `Rs. ${utgst.toFixed(2)}`);
     } else {
       drawSummaryRow("Central GST (CGST 9%):", `Rs. ${cgst.toFixed(2)}`);
       drawSummaryRow("State GST (SGST 9%):", `Rs. ${sgst.toFixed(2)}`);
@@ -228,9 +237,9 @@ export class InvoiceService {
     doc.moveDown(4);
     doc.fontSize(8).fillColor("#94A3B8");
     doc.text(
-      "This is a system-generated computer invoice issued pursuant to the OmniBid Escrow Trust Agreement and Rule 46 of the CGST Rules, 2017.",
+      `GST Rule 46 Invoice Preview — ${TAX_PROFESSIONAL_REVIEW_DISCLAIMER}`,
       40,
-      doc.page.height - 50,
+      doc.page.height - 55,
       { align: "center", width: 515 }
     );
 

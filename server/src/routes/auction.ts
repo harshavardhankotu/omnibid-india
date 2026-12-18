@@ -1,37 +1,78 @@
+import crypto from "crypto";
 import { Router, type IRouter, type Response } from "express";
 import { eq, and, sql, asc } from "drizzle-orm";
 import {
   db, usersTable, requirementsTable, bidsTable,
-  auctionConfigsTable, requirementLotsTable, categoriesTable,
+  auctionConfigsTable, requirementLotsTable,
 } from "@omnibid/db";
-import { requireAuth, requireAdmin } from "../middlewares/auth";
+import { requireAuth, requireAdmin, verifyAuthToken } from "../middlewares/auth";
 import { escapeHtml, isAdminIdentity } from "../lib/security.js";
+import {
+  evaluateBidPrivacyForViewer,
+  formatSealedBidderAlias,
+} from "../lib/auction-integrity.js";
 import { z } from "zod";
-import { calculateEscrowBreakdown, validateGSTIN } from "../lib/gstin-tds.js";
+import { calculateEscrowBreakdown, calculateUnifiedTaxAndEscrow, validateGSTIN } from "../lib/gstin-tds.js";
 import { simulateLiveBidding } from "../services/autonomous-engine.js";
 
-// Active SSE client registry for real-time auction broadcasts
+// Active SSE client registry for real-time auction broadcasts with authenticated identity
 type SseClient = {
   res: Response;
   requirementId: string;
+  userId: string;
+  role: string;
+  email: string;
 };
 const activeSseClients = new Set<SseClient>();
+
+interface SseTicketRecord {
+  userId: string;
+  role: string;
+  email: string;
+  requirementId: string;
+  expiresAt: number;
+}
+const sseTicketStore = new Map<string, SseTicketRecord>();
 
 // Set of auction requirement IDs where anti-sniping extension has fired
 export const extendedAuctions = new Set<string>();
 
 /**
- * Broadcasts an event to all connected SSE clients for a requirement
+ * Broadcasts an event to authenticated connected SSE clients for a requirement,
+ * stripping bidder identity / sealed prices per-recipient when required.
  */
 export function broadcastAuctionEvent(requirementId: string, eventName: string, data: any): void {
-  const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const client of activeSseClients) {
-    if (client.requirementId === requirementId) {
-      try {
-        client.res.write(payload);
-      } catch (err) {
-        // Socket closed
+    if (client.requirementId !== requirementId) continue;
+    try {
+      let clientPayload = data;
+      const isTargetSelf = Boolean(data?.providerId && data.providerId === client.userId);
+      const isAdminClient = isAdminIdentity({ role: client.role, email: client.email });
+      if (!isTargetSelf && !isAdminClient) {
+        if (data?.__isSealedUnrevealed) {
+          clientPayload = {
+            requirementId,
+            sealed: true,
+            timestamp: data.timestamp || new Date().toISOString(),
+          };
+        } else if (data?.__maskIdentity) {
+          const { __maskIdentity: _m, __isSealedUnrevealed: _s, providerId: _p, providerName, ...rest } = data;
+          clientPayload = {
+            ...rest,
+            providerId: "",
+            providerName: providerName || "Sealed Bidder",
+            isIdentityMasked: true,
+          };
+        }
+      } else if (data && (data.__maskIdentity !== undefined || data.__isSealedUnrevealed !== undefined)) {
+        const { __maskIdentity: _m, __isSealedUnrevealed: _s, ...clean } = data;
+        clientPayload = clean;
       }
+
+      const payload = `event: ${eventName}\ndata: ${JSON.stringify(clientPayload)}\n\n`;
+      client.res.write(payload);
+    } catch {
+      // Socket closed
     }
   }
 }
@@ -182,9 +223,10 @@ router.post("/auctions/:requirementId/reveal", requireAuth, async (req, res): Pr
   if (!ownedReq) { res.status(403).json({ error: "Only the requirement buyer can reveal sealed bids" }); return; }
 
   const [config] = await db.select().from(auctionConfigsTable).where(eq(auctionConfigsTable.requirementId, reqId));
-  if (!config || config.auctionType !== "sealed") { res.status(400).json({ error: "Not a sealed-bid auction" }); return; }
+  const isSealedAuction = config?.auctionType === "sealed" || ownedReq.auctionType === "sealed";
+  if (!isSealedAuction) { res.status(400).json({ error: "Not a sealed-bid auction" }); return; }
 
-  // Reveal all bids (in real system, unsealing would happen here)
+  // Reveal all non-rejected bids on the sealed auction
   const bids = await db.select({
     id: bidsTable.id,
     providerId: bidsTable.providerId,
@@ -196,7 +238,10 @@ router.post("/auctions/:requirementId/reveal", requireAuth, async (req, res): Pr
     .where(and(eq(bidsTable.requirementId, reqId), sql`status not in ('withdrawn','rejected')`))
     .orderBy(sql`bid_amount asc`);
 
-  await db.update(auctionConfigsTable).set({ updatedAt: new Date() }).where(eq(auctionConfigsTable.id, config.id));
+  if (config) {
+    await db.update(auctionConfigsTable).set({ updatedAt: new Date() }).where(eq(auctionConfigsTable.id, config.id));
+  }
+  await db.update(requirementsTable).set({ sealedRevealed: true }).where(eq(requirementsTable.id, reqId));
 
   res.json({
     revealed: true,
@@ -265,12 +310,58 @@ router.post("/auctions/:requirementId/lots", requireAuth, async (req, res): Prom
 });
 
 /**
+ * POST /auctions/:requirementId/stream-ticket
+ * Issues a short-lived opaque SSE ticket so EventSource never needs a long-lived JWT in the URL.
+ */
+router.post("/auctions/:requirementId/stream-ticket", requireAuth, async (req, res): Promise<void> => {
+  const reqId = String(req.params.requirementId);
+  const ticket = crypto.randomBytes(24).toString("hex");
+  const now = Date.now();
+
+  for (const [k, v] of sseTicketStore.entries()) {
+    if (v.expiresAt <= now) sseTicketStore.delete(k);
+  }
+
+  sseTicketStore.set(ticket, {
+    userId: req.user!.userId,
+    role: req.user!.role,
+    email: req.user!.email,
+    requirementId: reqId,
+    expiresAt: now + 90 * 1000,
+  });
+
+  res.json({ ticket, expiresInSeconds: 90 });
+});
+
+/**
  * GET /auctions/:requirementId/live-stream
- * Server-Sent Events (SSE) live ticker for real-time bid updates and auction countdown.
- * Immediately emits SNAPSHOT_SYNC containing leaderboard, totalBids, remainingSeconds, extended, currentL1.
+ * Authenticated Server-Sent Events (SSE) live ticker for reverse auctions.
+ * Requires Bearer token OR scoped ?ticket=<opaqueTicket> from POST /stream-ticket.
+ * Enforces two-envelope, sealed-bid, and sealedLiveIdentities privacy rules per connected user.
  */
 router.get("/auctions/:requirementId/live-stream", async (req, res): Promise<void> => {
   const reqId = String(req.params.requirementId);
+
+  let streamUser: { userId: string; role: string; email: string } | null = null;
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const payload = verifyAuthToken(authHeader.slice(7));
+    if (payload) {
+      streamUser = { userId: payload.userId, role: payload.role, email: payload.email };
+    }
+  } else if (typeof req.query.ticket === "string" && req.query.ticket.trim()) {
+    const rec = sseTicketStore.get(req.query.ticket.trim());
+    if (rec && rec.requirementId === reqId && rec.expiresAt > Date.now()) {
+      streamUser = { userId: rec.userId, role: rec.role, email: rec.email };
+    }
+  }
+
+  if (!streamUser) {
+    res.status(401).json({ error: "Unauthorized — live auction stream requires authentication" });
+    return;
+  }
+
+  const isAdminViewer = isAdminIdentity(streamUser);
 
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
@@ -279,12 +370,16 @@ router.get("/auctions/:requirementId/live-stream", async (req, res): Promise<voi
 
   res.write(`event: connected\ndata: ${JSON.stringify({ requirementId: reqId, status: "live", timestamp: new Date().toISOString() })}\n\n`);
 
-  // Register client for live broadcasts
-  const client: SseClient = { res, requirementId: reqId };
+  const client: SseClient = {
+    res,
+    requirementId: reqId,
+    userId: streamUser.userId,
+    role: streamUser.role,
+    email: streamUser.email,
+  };
   activeSseClients.add(client);
 
   try {
-    // 1. Fetch requirement to determine auction countdown and status
     const [reqRecord] = await db
       .select()
       .from(requirementsTable)
@@ -300,8 +395,7 @@ router.get("/auctions/:requirementId/live-stream", async (req, res): Promise<voi
     );
     const isExtended = extendedAuctions.has(reqId);
 
-    // 2. Fetch active bids ordered by bid amount ascending (lowest price first for reverse auction)
-    const activeBids = await db
+    const allBids = await db
       .select({
         id: bidsTable.id,
         providerId: bidsTable.providerId,
@@ -312,14 +406,50 @@ router.get("/auctions/:requirementId/live-stream", async (req, res): Promise<voi
       })
       .from(bidsTable)
       .where(and(eq(bidsTable.requirementId, reqId), sql`${bidsTable.status} not in ('withdrawn', 'rejected')`))
-      .orderBy(sql`${bidsTable.bidAmount} ASC`);
+      .orderBy(asc(bidsTable.createdAt));
 
-    const totalBids = activeBids.length;
-    const top3 = activeBids.slice(0, 3);
+    const aliasByProviderId = new Map<string, string>();
+    for (const b of allBids) {
+      if (!aliasByProviderId.has(b.providerId)) {
+        aliasByProviderId.set(b.providerId, formatSealedBidderAlias(aliasByProviderId.size));
+      }
+    }
 
-    // 3. Assemble Leaderboard (L1, L2, L3) with provider trust score & verified status
+    const totalBids = allBids.length;
+    const isSealedUnrevealed =
+      Boolean(reqRecord && reqRecord.auctionType === "sealed" && !reqRecord.sealedRevealed);
+    const isTwoEnvelope = reqRecord?.bidType === "two_envelope";
+
+    // Filter bids eligible for leaderboard ranking without ever exposing unapproved/sealed financial figures
+    const visiblePriceBids = allBids.filter((b) => {
+      if (!reqRecord) return true;
+      const privacy = evaluateBidPrivacyForViewer({
+        requirement: reqRecord,
+        bid: b,
+        viewerUserId: streamUser!.userId,
+        isAdminViewer,
+      });
+      if (isSealedUnrevealed && !isAdminViewer) return false;
+      if (isTwoEnvelope && b.status !== "envelope_a_approved" && b.status !== "accepted" && !isAdminViewer) {
+        return false;
+      }
+      return !privacy.hideFinancial;
+    });
+
+    const sortedVisible = [...visiblePriceBids].sort((a, b) => Number(a.bidAmount) - Number(b.bidAmount));
+    const top3 = sortedVisible.slice(0, 3);
+
     const leaderboard = await Promise.all(
       top3.map(async (b, index) => {
+        const privacy = reqRecord
+          ? evaluateBidPrivacyForViewer({
+              requirement: reqRecord,
+              bid: b,
+              viewerUserId: streamUser!.userId,
+              isAdminViewer,
+            })
+          : { maskIdentity: false, hideFinancial: false };
+
         const [provider] = await db
           .select({
             id: usersTable.id,
@@ -335,36 +465,59 @@ router.get("/auctions/:requirementId/live-stream", async (req, res): Promise<voi
         return {
           rank: `L${index + 1}` as "L1" | "L2" | "L3",
           bidId: b.id,
-          providerId: b.providerId,
-          providerName: provider?.name ?? "Verified Contractor",
+          providerId: privacy.maskIdentity ? "" : b.providerId,
+          providerName: privacy.maskIdentity
+            ? (aliasByProviderId.get(b.providerId) ?? "Sealed Bidder")
+            : (provider?.name ?? "Verified Contractor"),
           providerTrustScore: provider?.trustScore ?? 0,
           providerIsVerified: provider?.isVerified ?? false,
-          providerCity: provider?.city ?? null,
+          providerCity: privacy.maskIdentity ? null : (provider?.city ?? null),
           hasGstin: !!provider?.gstNumber,
-          bidAmount: Number(b.bidAmount),
+          bidAmount: privacy.hideFinancial ? null : Number(b.bidAmount),
+          isIdentityMasked: privacy.maskIdentity,
           createdAt: b.createdAt.toISOString(),
         };
       })
     );
 
-    const currentL1 = leaderboard.length > 0 ? leaderboard[0].bidAmount : null;
+    const currentL1 =
+      leaderboard.length > 0 && typeof leaderboard[0].bidAmount === "number"
+        ? leaderboard[0].bidAmount
+        : null;
 
-    // 4. Immediately emit event: SNAPSHOT_SYNC
     const snapshotPayload = {
       leaderboard,
       totalBids,
       remainingSeconds,
       extended: isExtended,
       currentL1,
+      sealed: isSealedUnrevealed && !isAdminViewer,
       timestamp: new Date().toISOString(),
     };
 
     res.write(`event: SNAPSHOT_SYNC\ndata: ${JSON.stringify(snapshotPayload)}\n\n`);
 
-    // Backwards-compatible bids_snapshot
-    res.write(`event: bids_snapshot\ndata: ${JSON.stringify({ bids: activeBids.slice(0, 10) })}\n\n`);
-  } catch (e: any) {
-    res.write(`event: error\ndata: ${JSON.stringify({ message: e.message })}\n\n`);
+    const sanitizedLiveBids = sortedVisible.slice(0, 10).map((b) => {
+      const privacy = reqRecord
+        ? evaluateBidPrivacyForViewer({
+            requirement: reqRecord,
+            bid: b,
+            viewerUserId: streamUser!.userId,
+            isAdminViewer,
+          })
+        : { maskIdentity: false, hideFinancial: false };
+      return {
+        id: b.id,
+        providerId: privacy.maskIdentity ? "" : b.providerId,
+        amount: privacy.hideFinancial ? null : Number(b.bidAmount),
+        status: b.status,
+        createdAt: b.createdAt.toISOString(),
+      };
+    });
+
+    res.write(`event: bids_snapshot\ndata: ${JSON.stringify({ bids: sanitizedLiveBids })}\n\n`);
+  } catch {
+    res.write(`event: error\ndata: ${JSON.stringify({ message: "Failed to load auction snapshot" })}\n\n`);
   }
 
   const heartbeat = setInterval(() => {
@@ -442,13 +595,26 @@ router.get("/auctions/:requirementId/purchase-order", requireAuth, async (req, r
     }
 
     const grossAmount = winningBid ? Number(winningBid.bidAmount) : Number(requirement.maxBudget);
-    const contractorGstin = contractor?.gstNumber || null;
+    const contractorGstin = contractor?.gstNumber || contractor?.gstin || contractor?.panNumber || null;
 
-    // Calculate GST & Sec 194C TDS estimate
     const breakdown = calculateEscrowBreakdown({
       grossAmountInr: grossAmount,
       gstinOrPan: contractorGstin,
     });
+    const unified = calculateUnifiedTaxAndEscrow({
+      bidAmountInr: grossAmount,
+      sector: requirement.sector || "Construction",
+      buyerStateCode: buyer?.stateCode || (buyer?.gstNumber ? buyer.gstNumber.slice(0, 2) : null) || "36",
+      providerStateCode: contractor?.stateCode || (contractorGstin && contractorGstin.length === 15 ? contractorGstin.slice(0, 2) : null),
+      providerGstinOrPan: contractorGstin,
+      hasValidPan: Boolean(contractor?.panNumber || contractor?.gstNumber || contractor?.gstin),
+      includePlatformGstInBuyerPayable: true,
+    });
+    const feeInr = unified.platformFeePaise / 100;
+    const feeGstInr = unified.platformFeeGst.totalGstPaise / 100;
+    const buyerTotalInr = unified.buyerEscrowTotalPaise / 100;
+    const contractorTdsInr = unified.tds.tdsAmountInr;
+    const contractorNetInr = unified.netProviderPayoutPaise / 100;
 
     const buyerGstValid = buyer?.gstNumber ? validateGSTIN(buyer.gstNumber).isValid : false;
     const poNumber = `OB-PO-${requirement.id.substring(0, 8).toUpperCase()}-${new Date().getFullYear()}`;
@@ -829,35 +995,43 @@ router.get("/auctions/:requirementId/purchase-order", requireAuth, async (req, r
             <span style="font-size: 12px; color: var(--text-muted);">Agreed works contract procurement value via reverse bidding</span>
           </td>
           <td>Agreed L1</td>
-          <td class="amount-col">₹${breakdown.grossAmountInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
+          <td class="amount-col">₹${grossAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
         </tr>
         <tr>
           <td>
-            <strong>OmniBid Platform Fee</strong><br>
-            <span style="font-size: 12px; color: var(--text-muted);">Marketplace workflow facilitation and dispute support fee</span>
+            <strong>OmniBid Facilitation Fee (Buyer-side)</strong><br>
+            <span style="font-size: 12px; color: var(--text-muted);">Marketplace workflow facilitation and milestone tracking fee (2% + 18% GST)</span>
           </td>
-          <td>2.00%</td>
-          <td class="amount-col">- ₹${breakdown.platformFeeInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
+          <td>2.00% + GST</td>
+          <td class="amount-col">+ ₹${(feeInr + feeGstInr).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
         </tr>
         <tr>
           <td>
-            <strong>Estimated Section 194C TDS</strong><br>
+            <strong>Total Buyer Order Value</strong><br>
+            <span style="font-size: 12px; color: var(--text-muted);">Gross bid plus platform facilitation fee and GST</span>
+          </td>
+          <td>Buyer Total</td>
+          <td class="amount-col">₹${buyerTotalInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
+        </tr>
+        <tr>
+          <td>
+            <strong>Estimated Section 194C TDS Withholding</strong><br>
             <span style="font-size: 12px; color: var(--text-muted);">
-              ${breakdown.grossAmountInr <= 30000
+              ${grossAmount <= 30000
                 ? "Single contract threshold note (Gross amount <= ₹30,000)"
-                : `Estimated under Sec 194C for ${safeEntityType} (confirm with CA)`}
+                : `Estimated under ${unified.tds.section} for ${safeEntityType} (confirm with CA)`}
             </span>
           </td>
-          <td>${(breakdown.tdsRate * 100).toFixed(2)}%</td>
-          <td class="amount-col">- ₹${breakdown.tdsInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
+          <td>${(unified.tds.tdsRate * 100).toFixed(2)}%</td>
+          <td class="amount-col">- ₹${contractorTdsInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
         </tr>
         <tr class="total-row">
           <td>
             <strong>Estimated Net Contractor Settlement</strong><br>
-            <span style="font-size: 12px; color: var(--primary);">Subject to milestone sign-off and tax verification</span>
+            <span style="font-size: 12px; color: var(--primary);">Gross contract value minus statutory TDS, subject to milestone sign-off</span>
           </td>
           <td>Net Payout</td>
-          <td class="amount-col">₹${breakdown.netSettlementInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
+          <td class="amount-col">₹${contractorNetInr.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
         </tr>
       </tbody>
     </table>

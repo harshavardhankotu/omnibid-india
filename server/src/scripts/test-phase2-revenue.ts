@@ -31,8 +31,8 @@ async function runTests() {
           phone: "+919876500001",
           role: "buyer",
           city: "Bengaluru",
-          state_code: "29",
-          entity_type: "company",
+          stateCode: "29",
+          entityType: "company",
           gstin: "29ABCDE1234F1Z5",
         },
         {
@@ -42,31 +42,33 @@ async function runTests() {
           phone: "+919876500002",
           role: "provider",
           city: "Bengaluru",
-          state_code: "29",
-          entity_type: "individual",
-          subscription_tier: "free",
-          digilocker_verified: false,
+          stateCode: "29",
+          entityType: "individual",
+          subscriptionTier: "free",
+          digilockerVerified: false,
         },
       ]);
 
       await db.insert(requirements).values({
         id: testReqId,
-        buyer_id: testBuyerId,
+        buyerId: testBuyerId,
         title: "Warehouse Construction Milestone Alpha",
         sector: "Construction",
         budget: "500000.00",
-        budget_inr: "500000.00",
+        maxBudget: "500000.00",
+        budgetInr: "500000.00",
         timeline: "60 days",
         status: "open",
       });
 
       await db.insert(bids).values({
         id: testBidId,
-        requirement_id: testReqId,
-        provider_id: testProviderId,
-        proposal_text: "Turnkey warehouse construction",
-        bid_amount: "100000.00", // ₹1,00,000 (> ₹30,000 threshold for 194C TDS)
-        amount_inr: "100000.00",
+        requirementId: testReqId,
+        providerId: testProviderId,
+        proposalText: "Turnkey warehouse construction",
+        message: "Turnkey warehouse construction",
+        bidAmount: "100000.00", // ₹1,00,000 (> ₹30,000 threshold for 194C TDS)
+        amountInr: "100000.00",
         status: "pending",
       });
     } catch (dbErr) {

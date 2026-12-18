@@ -20,6 +20,8 @@ export interface RequirementRecordForAnalysis {
   state: string | null;
   maxBudget: number;
   bidType: string;
+  auctionType?: string;
+  sealedRevealed?: boolean;
   customData: unknown;
 }
 
@@ -181,8 +183,10 @@ export function analyzeRequirementAndHyderabadMarket(input: {
   const rules = extractAuctionRules(requirement.customData);
   const boqItems = extractBoqItems(requirement.customData);
   const isTwoEnvelope = requirement.bidType === "two_envelope";
+  const isSealedUnrevealed =
+    requirement.auctionType === "sealed" && !Boolean(requirement.sealedRevealed);
 
-  // 1. Analyze target requirement's past bids (strictly excluding withdrawn & sealed hidden envelopes)
+  // 1. Analyze target requirement's past bids (strictly excluding withdrawn, sealed, & unapproved envelopes)
   const activeReqBids = requirementBids
     .filter((b) => b.status !== "withdrawn" && Number(b.bidAmount) > 0)
     .sort(
@@ -192,11 +196,13 @@ export function analyzeRequirementAndHyderabadMarket(input: {
 
   let hiddenSealedBidCount = 0;
   const visibleBids = activeReqBids.filter((b) => {
+    const isMyBid = b.providerId === requesterUserId;
     const isVisibleEnvelope =
-      !isTwoEnvelope ||
-      b.providerId === requesterUserId ||
-      b.status === "envelope_a_approved" ||
-      b.status === "accepted";
+      (!isTwoEnvelope ||
+        isMyBid ||
+        b.status === "envelope_a_approved" ||
+        b.status === "accepted") &&
+      (!isSealedUnrevealed || isMyBid);
     if (!isVisibleEnvelope) {
       hiddenSealedBidCount += 1;
       return false;
@@ -259,6 +265,9 @@ export function analyzeRequirementAndHyderabadMarket(input: {
     let reqWithBidsCount = 0;
 
     for (const r of reqs) {
+      if (r.auctionType === "sealed" && !Boolean(r.sealedRevealed)) {
+        continue;
+      }
       const rBudget = Math.round(Number(r.maxBudget) || 0);
       const rBids = (bidsByReqId.get(r.id) ?? []).filter((b) => {
         if (r.bidType === "two_envelope") {

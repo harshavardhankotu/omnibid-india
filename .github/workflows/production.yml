@@ -1,4 +1,4 @@
-name: Continuous Integration & Deployment
+name: Continuous Integration & Verification
 
 on:
   push:
@@ -8,44 +8,43 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Verify Monorepo
+    name: Build, Schema Check & Test Monorepo
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout Codebase
         uses: actions/checkout@v4
 
-      - name: Setup pnpm Package Manager
-        uses: pnpm/action-setup@v3
-        with:
-          version: 11 # Aligns with local pnpm v11 workspace version
-
       - name: Setup Node.js Environment (Node 22)
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: 'pnpm'
+
+      - name: Setup Bun Package Manager
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
 
       - name: Install Monorepo Dependencies
-        run: pnpm install --dangerously-allow-all-builds
+        run: bun install --frozen-lockfile
 
-      - name: Build Database and Shared Declarations
-        run: npx tsc -b shared/api-zod shared/api-client-react drizzle
+      - name: Verify Schema Canonicalization & Migrations Sync
+        run: npm run schema:check
 
       - name: Execute Workspace Typechecks
-        run: pnpm run typecheck
+        run: npm run typecheck
 
       - name: Build Client and Server Production Bundles
-        run: pnpm run build
+        run: npm run build
 
       - name: Run Global Vitest Suite
-        run: npx vitest run
+        run: npm test
 
-      - name: Setup Python 3.11 (Affiliate Suite)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+      - name: Run Master Compliance & Ledger Audit
+        run: npx tsx server/src/scripts/master-audit.ts
 
-      - name: Verify Affiliate Suite Python Syntax
+      - name: Security Dependency Audit
         run: |
-          python -m py_compile affiliate-suite/*.py
+          bun audit --prod --audit-level=critical
+          bun audit --prod || echo "::warning::Non-critical production advisories remain (track drizzle-zod compatibility for zod v4)"

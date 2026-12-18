@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { eq, and, desc, asc, avg, count, min, inArray } from "drizzle-orm";
-import { db, bidsTable, requirementsTable, usersTable, categoriesTable, reviewsTable, providerSubscriptionsTable, referralsTable } from "@omnibid/db";
+import { db, bidsTable, requirementsTable, usersTable, categoriesTable, reviewsTable, providerSubscriptionsTable, referralsTable, auctionConfigsTable, empanelmentTable } from "@omnibid/db";
 import { CreateBidBody, ListBidsQueryParams } from "@omnibid/api-zod";
 import { requireAuth, optionalAuth, requireCompliance } from "../middlewares/auth";
 import { isAdminIdentity, SlidingWindowRateLimiter } from "../lib/security.js";
@@ -22,10 +22,12 @@ import { SEEDED_AFFILIATE_OFFERS } from "./affiliate.js";
 import {
   computeBoqTotals,
   evaluateAutoExtension,
+  evaluateBidPrivacyForViewer,
   extractAuctionRules,
   extractBoqItems,
   extractBoqQuotesMap,
   formatSealedBidderAlias,
+  shouldHideAggregateLowestBid,
   validateMinDecrementRule,
 } from "../lib/auction-integrity.js";
 
@@ -77,14 +79,10 @@ router.get("/requirements/:requirementId/bids", optionalAuth, async (req, res): 
   const [requirement] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, requirementId));
   const bids = await db.select().from(bidsTable).where(eq(bidsTable.requirementId, requirementId)).orderBy(desc(bidsTable.isHighlighted));
 
-  const rules = extractAuctionRules(requirement?.customData);
   const boqQuotesMap = extractBoqQuotesMap(requirement?.customData);
-  const isAuctionStillLive =
-    !!requirement &&
-    requirement.status === "open" &&
-    new Date(requirement.auctionEndsAt).getTime() > Date.now();
-  const isTwoEnvelope = requirement?.bidType === "two_envelope";
   const isAdminUser = isAdminIdentity(req.user);
+  const isSealedRequirementUnrevealed =
+    Boolean(requirement && requirement.auctionType === "sealed" && !requirement.sealedRevealed);
 
   const aliasByProviderId = new Map<string, string>();
   [...bids]
@@ -96,13 +94,26 @@ router.get("/requirements/:requirementId/bids", optionalAuth, async (req, res): 
     });
 
   const formatted = (await Promise.all(bids.map(formatBid))).map((item) => {
+    const privacy = requirement
+      ? evaluateBidPrivacyForViewer({
+          requirement,
+          bid: { providerId: item.providerId, status: item.status },
+          viewerUserId: req.user?.userId,
+          isAdminViewer: isAdminUser,
+        })
+      : {
+          isTwoEnvelope: false,
+          isSealedAuction: false,
+          isSealedUnrevealed: false,
+          hideFinancial: false,
+          maskIdentity: false,
+        };
+
     const isMyBid = req.user?.userId === item.providerId;
     const canViewEnvelopeA =
       isMyBid || requirement?.buyerId === req.user?.userId || isAdminUser;
-    const isApproved = item.status === "envelope_a_approved" || item.status === "accepted";
-    const hideFinancial = isTwoEnvelope && !isMyBid && !isApproved && !isAdminUser;
-    const shouldMaskIdentity =
-      rules.sealedLiveIdentities && isAuctionStillLive && !isMyBid && !isAdminUser;
+    const hideFinancial = privacy.hideFinancial;
+    const shouldMaskIdentity = privacy.maskIdentity;
 
     return {
       ...item,
@@ -116,15 +127,24 @@ router.get("/requirements/:requirementId/bids", optionalAuth, async (req, res): 
       envelopeAUrl: canViewEnvelopeA ? item.envelopeAUrl : null,
       subcontractorName: shouldMaskIdentity ? null : item.subcontractorName,
       bidAmount: hideFinancial ? 0 : item.bidAmount,
-      message: hideFinancial ? "Financial bid hidden until Envelope A approval" : item.message,
+      bidAmountSealed: hideFinancial,
+      message: hideFinancial
+        ? privacy.isSealedUnrevealed
+          ? "Financial bid sealed until reveal"
+          : "Financial bid hidden until Envelope A approval"
+        : item.message,
       isIdentityMasked: shouldMaskIdentity,
       boqQuotes: hideFinancial ? [] : (boqQuotesMap[item.id] ?? []),
     };
   });
 
-  if (sortBy === "lowest_price") formatted.sort((a, b) => a.bidAmount - b.bidAmount);
-  else if (sortBy === "highest_rating") formatted.sort((a, b) => (b.providerAvgRating ?? 0) - (a.providerAvgRating ?? 0));
-  else if (sortBy === "fastest_start") formatted.sort(() => 0);
+  if (sortBy === "lowest_price" && !(isSealedRequirementUnrevealed && !isAdminUser)) {
+    formatted.sort((a, b) => a.bidAmount - b.bidAmount);
+  } else if (sortBy === "highest_rating") {
+    formatted.sort((a, b) => (b.providerAvgRating ?? 0) - (a.providerAvgRating ?? 0));
+  } else if (sortBy === "fastest_start") {
+    formatted.sort(() => 0);
+  }
 
   formatted.sort((a, b) => (b.isHighlighted ? 1 : 0) - (a.isHighlighted ? 1 : 0));
   res.json(formatted);
@@ -153,6 +173,51 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
   if (new Date(requirement.auctionEndsAt).getTime() <= Date.now()) {
     res.status(400).json({ error: "Bidding has ended for this requirement." });
     return;
+  }
+
+  // Enforce pre-qualification / invited-vendor whitelist when configured on the auction
+  const [auctionConfig] = await db
+    .select()
+    .from(auctionConfigsTable)
+    .where(eq(auctionConfigsTable.requirementId, requirementId));
+
+  if (auctionConfig?.vendorQualificationRequired) {
+    let qualifiedIds: string[] = [];
+    if (Array.isArray(auctionConfig.qualifiedVendorIds)) {
+      qualifiedIds = auctionConfig.qualifiedVendorIds.map(String);
+    } else if (typeof auctionConfig.qualifiedVendorIds === "string" && auctionConfig.qualifiedVendorIds.trim()) {
+      try {
+        const parsedIds = JSON.parse(auctionConfig.qualifiedVendorIds);
+        if (Array.isArray(parsedIds)) qualifiedIds = parsedIds.map(String);
+      } catch {
+        qualifiedIds = [];
+      }
+    }
+    if (qualifiedIds.length > 0) {
+      if (!qualifiedIds.includes(req.user!.userId)) {
+        res.status(403).json({
+          error: "This restricted RFQ is limited to buyer-approved vendors only.",
+        });
+        return;
+      }
+    } else {
+      const [empanelment] = await db
+        .select()
+        .from(empanelmentTable)
+        .where(
+          and(
+            eq(empanelmentTable.enterpriseId, requirement.buyerId),
+            eq(empanelmentTable.providerId, req.user!.userId),
+            eq(empanelmentTable.status, "active")
+          )
+        );
+      if (!empanelment) {
+        res.status(403).json({
+          error: "Participation requires active empanelment on the buyer's Approved Vendor List.",
+        });
+        return;
+      }
+    }
   }
 
   // A provider may only have one live bid per requirement, including sealed bids under review.
@@ -316,6 +381,8 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
 
   // Check if this new bid captures L1 position
   const newBidAmount = effectiveBidAmount;
+  const isSealedUnrevealed = requirement.auctionType === "sealed" && !requirement.sealedRevealed;
+  const shouldExposeBidSignals = bidStatus === "active" && !isSealedUnrevealed;
   const isNewL1 = !previousL1 || newBidAmount < Number(previousL1.bidAmount);
 
   if (isNewL1) {
@@ -350,8 +417,11 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
         extendedBySeconds: extEval.extendedBySeconds,
         autoExtensionsUsed: extEval.nextExtensionsUsed,
         maxAutoExtensions: auctionRules.maxAutoExtensions,
-        triggeredByBidId: bid.id,
-        newL1Amount: newBidAmount,
+        ...(shouldExposeBidSignals
+          ? { triggeredByBidId: bid.id, newL1Amount: newBidAmount }
+          : { sealed: true }),
+        __isSealedUnrevealed: isSealedUnrevealed,
+        __maskIdentity: auctionRules.sealedLiveIdentities,
         reason: `Anti-sniping auto extension (+${extEval.extendedBySeconds}s) triggered within final ${auctionRules.autoExtendWindowSeconds}s`,
         timestamp: new Date().toISOString(),
       });
@@ -362,10 +432,12 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
         category: "status",
         type: "auction_extended",
         title: `Auction Deadline Extended (+${Math.round(extEval.extendedBySeconds / 60)}m)`,
-        description: `Anti-sniping protection extended closing time (extension #${extEval.nextExtensionsUsed}${auctionRules.maxAutoExtensions > 0 ? ` of ${auctionRules.maxAutoExtensions}` : ""}) after an L1 bid of ₹${Number(newBidAmount).toLocaleString("en-IN")}.`,
+        description: shouldExposeBidSignals
+          ? `Anti-sniping protection extended closing time (extension #${extEval.nextExtensionsUsed}${auctionRules.maxAutoExtensions > 0 ? ` of ${auctionRules.maxAutoExtensions}` : ""}) after an L1 bid of ₹${Number(newBidAmount).toLocaleString("en-IN")}.`
+          : `Anti-sniping protection extended closing time (extension #${extEval.nextExtensionsUsed}).`,
         actorName: "Anti-Sniping Guard",
         actorRole: "System",
-        amountInr: Number(newBidAmount),
+        amountInr: shouldExposeBidSignals ? Number(newBidAmount) : null,
         statusFrom: "closing",
         statusTo: "extended",
       });
@@ -382,8 +454,7 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
       .where(eq(requirementsTable.id, requirementId));
   }
 
-  if (isNewL1) {
-
+  if (isNewL1 && shouldExposeBidSignals) {
     // 2. Trigger notifyOutbid to the previously leading contractor (unless already notified via requirement subscription)
     if (
       previousL1 &&
@@ -398,12 +469,13 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
       ).catch((err) => console.warn("[Bids] Failed to send outbid notification:", err));
     }
 
-    // 3. Emit real-time L1 update via SSE
+    // 3. Emit real-time L1 update via SSE (masking bidder identity when sealedLiveIdentities is enabled)
     broadcastAuctionEvent(requirementId, "NEW_L1_BID", {
       requirementId,
       bidId: bid.id,
       amount: newBidAmount,
       providerId: req.user!.userId,
+      __maskIdentity: auctionRules.sealedLiveIdentities,
       timestamp: new Date().toISOString(),
     });
 
@@ -412,10 +484,18 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
     broadcastDeal(requirement, bid, matchedOffer).catch((err) =>
       console.warn("[Bids] Failed to broadcast deal to Telegram:", err)
     );
+  } else if (bidStatus === "active" && isSealedUnrevealed) {
+    broadcastAuctionEvent(requirementId, "SEALED_BID_RECEIVED", {
+      requirementId,
+      bidId: bid.id,
+      sealed: true,
+      __isSealedUnrevealed: true,
+      timestamp: new Date().toISOString(),
+    });
   }
 
-  // Notify requirement subscribers whose current best bid (or previous L1) is beaten by this new active bid
-  if (bidStatus === "active") {
+  // Notify requirement subscribers only when bid is unsealed & active
+  if (shouldExposeBidSignals) {
     dispatchLowerBidAlertsForRequirement({
       requirementId,
       requirementTitle: requirement.title,
@@ -424,21 +504,29 @@ router.post("/requirements/:requirementId/bids", requireAuth, requireCompliance,
       bidderId: req.user!.userId,
       previousL1Amount: previousL1 ? Number(previousL1.bidAmount) : null,
       existingBids: existingBidsSnapshot,
+      isSealed: isSealedUnrevealed,
     }).catch((err) => console.warn("[Bids] Failed to dispatch lower-bid alerts:", err));
   }
 
   if (bidStatus === "active") {
     const [bidderUser] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, req.user!.userId));
+    const maskActivityIdentity = isSealedUnrevealed || auctionRules.sealedLiveIdentities;
     recordRequirementActivity({
       id: `bid-placed-${bid.id}`,
       requirementId,
       category: "bids",
-      type: isNewL1 ? "bid_l1_captured" : "bid_placed",
-      title: isNewL1 ? "New L1 Lowest Bid Placed" : "Bid Submitted",
-      description: `Quoted ₹${Number(newBidAmount).toLocaleString("en-IN")} · Est. completion: ${bid.estimatedCompletion}${isNewL1 ? " — captured L1 lowest position" : ""}.`,
-      actorName: bidderUser?.name ?? "Contractor",
+      type: shouldExposeBidSignals && isNewL1 ? "bid_l1_captured" : "bid_placed",
+      title: isSealedUnrevealed
+        ? "Sealed Bid Submitted"
+        : isNewL1
+        ? "New L1 Lowest Bid Placed"
+        : "Bid Submitted",
+      description: isSealedUnrevealed
+        ? `Sealed offer submitted (${bid.estimatedCompletion}). Financial details stay hidden until reveal.`
+        : `Quoted ₹${Number(newBidAmount).toLocaleString("en-IN")} · Est. completion: ${bid.estimatedCompletion}${isNewL1 ? " — captured L1 lowest position" : ""}.`,
+      actorName: maskActivityIdentity ? "Sealed Bidder" : (bidderUser?.name ?? "Contractor"),
       actorRole: "Contractor",
-      amountInr: Number(newBidAmount),
+      amountInr: isSealedUnrevealed ? null : Number(newBidAmount),
       statusFrom: null,
       statusTo: "active",
       timestamp: bid.createdAt.toISOString(),
@@ -513,6 +601,7 @@ router.post("/bids/:id/approve-envelope-a", requireAuth, async (req, res): Promi
     bidderId: bid.providerId,
     previousL1Amount: previousLowestRevealed ? Number(previousLowestRevealed.bidAmount) : null,
     existingBids: existingBidsBeforeReveal.filter((b) => b.id !== id),
+    isSealed: requirement.auctionType === "sealed" && !requirement.sealedRevealed,
   }).catch((err) => console.warn("[Bids] Failed to dispatch lower-bid alerts on envelope reveal:", err));
 
   res.json(await formatBid(updated));
@@ -557,8 +646,21 @@ router.get("/bids/my", requireAuth, async (req, res): Promise<void> => {
     const [req2] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, b.requirementId));
     const [cat] = req2 ? await db.select().from(categoriesTable).where(eq(categoriesTable.id, req2.categoryId)) : [null];
     const [buyer] = req2 ? await db.select().from(usersTable).where(eq(usersTable.id, req2.buyerId)) : [null];
-    const [bidStats] = req2 ? await db.select({ count: count(), minBid: min(bidsTable.bidAmount) }).from(bidsTable).where(eq(bidsTable.requirementId, req2.id)) : [null];
+    const [bidStats] = req2
+      ? await db
+          .select({ count: count(), minBid: min(bidsTable.bidAmount) })
+          .from(bidsTable)
+          .where(
+            req2.bidType === "two_envelope"
+              ? and(
+                  eq(bidsTable.requirementId, req2.id),
+                  inArray(bidsTable.status, ["envelope_a_approved", "accepted"])
+                )
+              : and(eq(bidsTable.requirementId, req2.id), inArray(bidsTable.status, ["active", "accepted"]))
+          )
+      : [null];
 
+    const hideLowest = req2 ? shouldHideAggregateLowestBid(req2) : false;
     const formattedBid = await formatBid(b);
     return {
       ...formattedBid,
@@ -588,7 +690,7 @@ router.get("/bids/my", requireAuth, async (req, res): Promise<void> => {
         isHighTicket: req2.isHighTicket,
         isRecurring: req2.isRecurring,
         bidCount: Number(bidStats?.count ?? 0),
-        lowestBid: bidStats?.minBid ? Number(bidStats.minBid) : null,
+        lowestBid: hideLowest ? null : bidStats?.minBid ? Number(bidStats.minBid) : null,
         buyerName: buyer.name,
         createdAt: req2.createdAt.toISOString(),
       } : null,
@@ -641,6 +743,8 @@ router.post(
           state: requirement.state,
           maxBudget: Number(requirement.maxBudget),
           bidType: requirement.bidType,
+          auctionType: requirement.auctionType,
+          sealedRevealed: requirement.sealedRevealed,
           customData: requirement.customData,
         },
         category: category
@@ -668,6 +772,8 @@ router.post(
           state: r.state,
           maxBudget: Number(r.maxBudget),
           bidType: r.bidType,
+          auctionType: r.auctionType,
+          sealedRevealed: r.sealedRevealed,
           customData: r.customData,
         })),
         allBids: allBids.map((b) => ({

@@ -207,7 +207,7 @@ router.get("/sitemap.xml", async (req: Request, res: Response): Promise<void> =>
       const dbReqs = await db
         .select({
           id: requirements.id,
-          createdAt: requirements.created_at,
+          createdAt: requirements.createdAt,
           status: requirements.status,
         })
         .from(requirements)

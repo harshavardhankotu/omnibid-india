@@ -1,16 +1,18 @@
 import { Router, type IRouter } from "express";
-import { eq, and, sql, desc } from "drizzle-orm";
+import { eq, and, desc } from "drizzle-orm";
 import {
   db, usersTable, requirementsTable, bidsTable,
   gpsTrackingTable, sustainabilityRecordsTable,
 } from "@omnibid/db";
 import { requireAuth } from "../middlewares/auth";
+import { isAdminIdentity } from "../lib/security.js";
 import { z } from "zod";
 
 const router: IRouter = Router();
 
 const PROVIDER_ROLES = ["provider", "both", "solo_provider", "agency_provider"];
-const CATEGORIES_WITH_GPS = ["logistics", "home", "healthcare", "security", "events", "auto-fleet", "construction", "heavy-machinery"];
+const ACTIVE_TRACKING_STATUSES = new Set(["accepted", "in_escrow", "in_progress"]);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Haversine distance in km
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -21,10 +23,57 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-// POST /tracking/gps — provider posts their GPS location
+async function resolveTrackingContext(
+  requirementId: string,
+  user: { userId: string; role?: string; email?: string }
+) {
+  if (!UUID_REGEX.test(requirementId)) {
+    return { errorStatus: 400 as const, error: "Invalid requirement ID format" };
+  }
+
+  const [requirement] = await db
+    .select()
+    .from(requirementsTable)
+    .where(eq(requirementsTable.id, requirementId));
+  if (!requirement) {
+    return { errorStatus: 404 as const, error: "Requirement not found" };
+  }
+
+  let winningBid: typeof bidsTable.$inferSelect | undefined;
+  if (requirement.winningBidId) {
+    const [b] = await db.select().from(bidsTable).where(eq(bidsTable.id, requirement.winningBidId));
+    winningBid = b;
+  }
+  if (!winningBid) {
+    const [acceptedBid] = await db
+      .select()
+      .from(bidsTable)
+      .where(and(eq(bidsTable.requirementId, requirementId), eq(bidsTable.status, "accepted")));
+    winningBid = acceptedBid;
+  }
+
+  const isAdmin = isAdminIdentity(user);
+  const isBuyer = requirement.buyerId === user.userId;
+  const isAwardedProvider = Boolean(winningBid && winningBid.providerId === user.userId);
+  const isContractActive = ACTIVE_TRACKING_STATUSES.has(requirement.status);
+
+  return {
+    requirement,
+    winningBid,
+    isAdmin,
+    isBuyer,
+    isAwardedProvider,
+    isContractActive,
+  };
+}
+
+// POST /tracking/gps — only the awarded provider on an active contract may post GPS coordinates
 router.post("/tracking/gps", requireAuth, async (req, res): Promise<void> => {
   const [user] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
-  if (!user || !PROVIDER_ROLES.includes(user.role)) { res.status(403).json({ error: "Providers only" }); return; }
+  if (!user || !PROVIDER_ROLES.includes(user.role)) {
+    res.status(403).json({ error: "Providers only" });
+    return;
+  }
 
   const parsed = z.object({
     requirementId: z.string().uuid(),
@@ -35,7 +84,26 @@ router.post("/tracking/gps", requireAuth, async (req, res): Promise<void> => {
     speedKmh: z.number().min(0).optional(),
     accuracyMeters: z.number().min(0).optional(),
   }).safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.message });
+    return;
+  }
+
+  const ctx = await resolveTrackingContext(parsed.data.requirementId, req.user!);
+  if ("errorStatus" in ctx) {
+    res.status(ctx.errorStatus).json({ error: ctx.error });
+    return;
+  }
+  if (!ctx.isAwardedProvider && !ctx.isAdmin) {
+    res.status(403).json({ error: "Forbidden — only the awarded contractor can share GPS for this requirement" });
+    return;
+  }
+  if (!ctx.isContractActive) {
+    res.status(409).json({ error: `GPS tracking is only allowed on active contracts (current status: ${ctx.requirement.status})` });
+    return;
+  }
+
+  const isSharing = parsed.data.status !== "completed";
 
   const [tracking] = await db.insert(gpsTrackingTable).values({
     requirementId: parsed.data.requirementId,
@@ -45,58 +113,88 @@ router.post("/tracking/gps", requireAuth, async (req, res): Promise<void> => {
     longitude: String(parsed.data.longitude),
     status: parsed.data.status,
     etaMinutes: parsed.data.etaMinutes,
-    speedKmh: parsed.data.speedKmh ? String(parsed.data.speedKmh) : null,
+    speedKmh: parsed.data.speedKmh !== undefined ? String(parsed.data.speedKmh) : null,
     accuracyMeters: parsed.data.accuracyMeters,
-    isSharing: true,
+    isSharing,
   }).returning();
 
-  // Update user's last known location
-  await db.update(usersTable).set({
-    latitude: String(parsed.data.latitude),
-    longitude: String(parsed.data.longitude),
-  }).where(eq(usersTable.id, user.id));
+  if (isSharing) {
+    await db.update(usersTable).set({
+      latitude: String(parsed.data.latitude),
+      longitude: String(parsed.data.longitude),
+    }).where(eq(usersTable.id, user.id));
+  }
 
   res.status(201).json({
     ...tracking,
-    latitude: Number(tracking.latitude),
-    longitude: Number(tracking.longitude),
-    speedKmh: Number(tracking.speedKmh ?? 0),
+    latitude: isSharing ? Number(tracking.latitude) : null,
+    longitude: isSharing ? Number(tracking.longitude) : null,
+    speedKmh: isSharing ? Number(tracking.speedKmh ?? 0) : null,
+    isSharing,
     createdAt: tracking.createdAt.toISOString(),
     message: parsed.data.status === "on_site" ? "Arrival confirmed — buyer has been notified" : "Location updated",
   });
 });
 
-// GET /tracking/gps/:requirementId — get latest GPS data for a requirement
+// GET /tracking/gps/:requirementId — restricted to buyer, awarded provider, or admin; redacts exact coordinates when sharing stopped or contract inactive
 router.get("/tracking/gps/:requirementId", requireAuth, async (req, res): Promise<void> => {
   const reqId = String(req.params.requirementId);
-  const [req_] = await db.select().from(requirementsTable).where(eq(requirementsTable.id, reqId));
-  if (!req_) { res.status(404).json({ error: "Requirement not found" }); return; }
+  const ctx = await resolveTrackingContext(reqId, req.user!);
+  if ("errorStatus" in ctx) {
+    res.status(ctx.errorStatus).json({ error: ctx.error });
+    return;
+  }
 
-  // Latest tracking points per user
+  if (!ctx.isBuyer && !ctx.isAwardedProvider && !ctx.isAdmin) {
+    res.status(403).json({
+      error: "Forbidden — GPS tracking data is restricted to the contract buyer, awarded contractor, or admin",
+    });
+    return;
+  }
+
+  const req_ = ctx.requirement;
+
   const trackingPoints = await db.select().from(gpsTrackingTable)
     .where(eq(gpsTrackingTable.requirementId, reqId))
     .orderBy(desc(gpsTrackingTable.createdAt))
     .limit(50);
 
-  // Group by user — get latest per provider
+  // Filter strictly to the awarded provider (if known) and pick latest per provider
   const byProvider = new Map<string, typeof trackingPoints[0]>();
   for (const pt of trackingPoints) {
+    if (ctx.winningBid && pt.userId !== ctx.winningBid.providerId) continue;
     if (!byProvider.has(pt.userId)) byProvider.set(pt.userId, pt);
   }
 
   const [user] = await db.select().from(usersTable).where(eq(usersTable.id, req.user!.userId));
 
-  // Determine SLA status for enterprise
   const latestPoints = Array.from(byProvider.values());
-  const onSite = latestPoints.filter(p => p.status === "on_site").length;
-  const enRoute = latestPoints.filter(p => p.status === "en_route").length;
+  const sanitizedProviders = latestPoints.map((p) => {
+    const canExposeExactLocation =
+      ctx.isContractActive && p.isSharing === true && p.status !== "completed";
+
+    return {
+      userId: p.userId,
+      latitude: canExposeExactLocation && p.latitude !== null ? Number(p.latitude) : null,
+      longitude: canExposeExactLocation && p.longitude !== null ? Number(p.longitude) : null,
+      status: p.status,
+      etaMinutes: canExposeExactLocation ? p.etaMinutes : null,
+      speedKmh: canExposeExactLocation ? Number(p.speedKmh ?? 0) : null,
+      isSharing: Boolean(canExposeExactLocation),
+      redacted: !canExposeExactLocation,
+      lastUpdated: p.createdAt.toISOString(),
+    };
+  });
+
+  const onSite = sanitizedProviders.filter(p => p.status === "on_site").length;
+  const enRoute = sanitizedProviders.filter(p => p.status === "en_route").length;
 
   const isEnterprise = user?.role === "enterprise_buyer";
   const slaStatus = isEnterprise ? {
-    totalProviders: latestPoints.length,
+    totalProviders: sanitizedProviders.length,
     onSite,
     enRoute,
-    slaBreached: latestPoints.some(p => p.etaMinutes && p.etaMinutes > 60),
+    slaBreached: sanitizedProviders.some(p => p.etaMinutes !== null && p.etaMinutes > 60),
     overallStatus: onSite > 0 ? "on_site" : enRoute > 0 ? "en_route" : "awaiting_start",
   } : null;
 
@@ -104,31 +202,38 @@ router.get("/tracking/gps/:requirementId", requireAuth, async (req, res): Promis
     requirementId: reqId,
     requirementTitle: req_.title,
     requirementCity: req_.city,
-    providers: latestPoints.map(p => ({
-      userId: p.userId,
-      latitude: Number(p.latitude),
-      longitude: Number(p.longitude),
-      status: p.status,
-      etaMinutes: p.etaMinutes,
-      speedKmh: Number(p.speedKmh ?? 0),
-      isSharing: p.isSharing,
-      lastUpdated: p.createdAt.toISOString(),
-    })),
+    contractStatus: req_.status,
+    isContractActive: ctx.isContractActive,
+    providers: sanitizedProviders,
     slaStatus,
-    privacyNote: "Provider location is shared only for the duration of an active booking and automatically stops on job completion.",
+    privacyNote: "Exact GPS coordinates are restricted to active contract participants and are redacted when sharing stops or the job closes.",
   });
 });
 
-// POST /tracking/gps/stop — provider stops sharing location
+// POST /tracking/gps/stop — awarded provider (or admin) stops sharing location
 router.post("/tracking/gps/stop", requireAuth, async (req, res): Promise<void> => {
   const parsed = z.object({ requirementId: z.string().uuid() }).safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.message });
+    return;
+  }
 
+  const ctx = await resolveTrackingContext(parsed.data.requirementId, req.user!);
+  if ("errorStatus" in ctx) {
+    res.status(ctx.errorStatus).json({ error: ctx.error });
+    return;
+  }
+  if (!ctx.isAwardedProvider && !ctx.isAdmin) {
+    res.status(403).json({ error: "Forbidden — only the awarded contractor can stop GPS sharing for this contract" });
+    return;
+  }
+
+  const targetUserId = ctx.winningBid?.providerId ?? req.user!.userId;
   await db.update(gpsTrackingTable)
     .set({ isSharing: false })
-    .where(and(eq(gpsTrackingTable.requirementId, parsed.data.requirementId), eq(gpsTrackingTable.userId, req.user!.userId)));
+    .where(and(eq(gpsTrackingTable.requirementId, parsed.data.requirementId), eq(gpsTrackingTable.userId, targetUserId)));
 
-  res.json({ ok: true, message: "Location sharing stopped" });
+  res.json({ ok: true, isSharing: false, message: "Location sharing stopped and coordinates redacted" });
 });
 
 // POST /tracking/sustainability — compute and save sustainability record for a bid

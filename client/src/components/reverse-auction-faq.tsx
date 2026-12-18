@@ -35,7 +35,7 @@ const FAQ_ITEMS: FaqItem[] = [
     audienceLabel: "For Buyers",
     question: "What does L1 mean, and do buyers have to award the lowest price?",
     answer:
-      "L1 refers to the lowest active financial bid in the auction. While L1 gives buyers the most competitive rate benchmark, you are never forced to choose price alone—you can compare DigiLocker & GST verification status, provider trust scores, past buyer ratings, and delivery timelines, or use AI Smart Match before locking an award.",
+      "L1 refers to the lowest active financial bid in the auction. While L1 gives buyers the most competitive rate benchmark, you are never forced to choose price alone—you can compare GSTIN & compliance review status, provider trust scores, past buyer ratings, and delivery timelines, or use AI Smart Match before locking an award.",
   },
   {
     id: "two-envelope-rfp",
@@ -64,18 +64,18 @@ const FAQ_ITEMS: FaqItem[] = [
   {
     id: "escrow-and-tds",
     audience: "escrow",
-    audienceLabel: "Escrow & Tax",
-    question: "How are escrow fees, GSTIN verification, and Section 194C TDS handled?",
+    audienceLabel: "Payments & Tax",
+    question: "How are platform fees, GSTIN estimates, and Section 194C TDS handled?",
     answer:
-      "Once a bid is accepted, the buyer funds milestone-backed escrow rather than paying upfront blindly. Both parties see an itemized settlement breakdown before locking L1—including the standard 2% platform escrow retainer and automatic Income Tax Act Section 194C TDS calculation (1% for individuals/HUFs or 2% for companies above the ₹30,000 threshold).",
+      "Once a bid is accepted, buyers track funding and milestone approvals in the payment workflow rather than releasing everything upfront. Both parties see an indicative settlement breakdown before locking L1—including the 2% buyer facilitation fee (+18% GST) and estimated Income Tax Act Section 194C TDS (1% for individuals/HUFs or 2% for companies above the ₹30,000 threshold, subject to CA review).",
   },
   {
     id: "dispute-protection",
     audience: "escrow",
-    audienceLabel: "Escrow & Tax",
+    audienceLabel: "Payments & Tax",
     question: "What happens if work quality or delivery timelines are disputed?",
     answer:
-      "Escrow funds remain protected until milestone work proofs are verified. If an issue arises on an active contract, the buyer can raise a formal dispute directly from the requirement page, giving the provider a structured 7-day response window while funds stay safely held in escrow.",
+      "Milestone disbursements are paused while an open dispute exists on the contract. If an issue arises on an active contract, the buyer can raise a formal dispute directly from the requirement page, giving the provider a structured 7-day response window before settlement resolution.",
   },
 ];
 

@@ -38,6 +38,7 @@ import MarketplacePage from "@/pages/marketplace";
 import EscrowCheckoutPage from "@/pages/escrow-checkout";
 import HyderabadCivilWorksPage from "@/pages/hyderabad-civil-works";
 import GrowthHub from "@/pages/growth-hub";
+import QuoteComparisonPage from "@/pages/quote-comparison";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -104,6 +105,8 @@ function Router() {
       <Route path="/tracking" component={Tracking} />
       <Route path="/hyderabad-civil-works" component={HyderabadCivilWorksPage} />
       <Route path="/growth" component={GrowthHub} />
+      <Route path="/quote-comparison/:requirementId" component={QuoteComparisonPage} />
+      <Route path="/quote-comparison" component={QuoteComparisonPage} />
       <Route path="/auction/:requirementId" component={AdvancedAuction} />
       <Route component={NotFound} />
     </Switch>

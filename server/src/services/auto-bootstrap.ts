@@ -159,30 +159,111 @@ export function registerRegionalTender(tender: RegionalTender): void {
 let cachedVapidPublicKey = process.env.VAPID_PUBLIC_KEY || "";
 let cachedVapidPrivateKey = process.env.VAPID_PRIVATE_KEY || "";
 
+const DISALLOWED_VAPID_MARKERS = [
+  "omnibid-india-production-ephemeral-vapid-seed-v1",
+  "changeme",
+  "mock",
+  "placeholder",
+  "test-vapid",
+];
+
 /**
- * Ensures valid VAPID keys are loaded from environment or deterministically generated.
+ * Validates that a VAPID public/private keypair is a genuine NIST P-256 (prime256v1) EC keypair
+ * whose public point mathematically matches the 32-byte private scalar.
+ */
+export function validateVapidKeyPair(
+  publicKey: string,
+  privateKey: string
+): { valid: boolean; reason?: string } {
+  const pub = (publicKey || "").trim();
+  const priv = (privateKey || "").trim();
+  if (!pub || !priv) {
+    return { valid: false, reason: "Missing VAPID_PUBLIC_KEY or VAPID_PRIVATE_KEY" };
+  }
+
+  const lower = `${pub} ${priv}`.toLowerCase();
+  if (DISALLOWED_VAPID_MARKERS.some((marker) => lower.includes(marker))) {
+    return { valid: false, reason: "Placeholder VAPID keys are forbidden" };
+  }
+
+  try {
+    const privBuf = Buffer.from(priv, "base64url");
+    const pubBuf = Buffer.from(pub, "base64url");
+    if (privBuf.length !== 32 || pubBuf.length !== 65 || pubBuf[0] !== 0x04) {
+      return { valid: false, reason: "Invalid EC P-256 VAPID key byte lengths" };
+    }
+    const ecdh = crypto.createECDH("prime256v1");
+    ecdh.setPrivateKey(privBuf);
+    const derivedPub = ecdh.getPublicKey("base64url");
+    if (derivedPub !== pub) {
+      return { valid: false, reason: "VAPID public key does not match private key" };
+    }
+    return { valid: true };
+  } catch {
+    return { valid: false, reason: "Malformed EC P-256 VAPID keypair" };
+  }
+}
+
+export function resetVapidCacheForTests(): void {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("resetVapidCacheForTests is forbidden in production");
+  }
+  cachedVapidPublicKey = "";
+  cachedVapidPrivateKey = "";
+}
+
+export function isVapidReady(): { ok: boolean; mode: "configured" | "ephemeral-dev" | "invalid"; reason?: string } {
+  const envPub = (process.env.VAPID_PUBLIC_KEY || cachedVapidPublicKey || "").trim();
+  const envPriv = (process.env.VAPID_PRIVATE_KEY || cachedVapidPrivateKey || "").trim();
+  if (!envPub || !envPriv) {
+    return { ok: false, mode: "invalid", reason: "VAPID keys not initialized" };
+  }
+  const check = validateVapidKeyPair(envPub, envPriv);
+  if (!check.valid) {
+    return { ok: false, mode: "invalid", reason: check.reason };
+  }
+  return {
+    ok: true,
+    mode: process.env.NODE_ENV === "production" ? "configured" : "ephemeral-dev",
+  };
+}
+
+/**
+ * Ensures valid EC P-256 VAPID keys exist.
+ * - Production: MUST be explicitly supplied via VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY and pass EC P-256 validation.
+ *   Never falls back to deterministic or auto-generated keys in production.
+ * - Non-production (dev/test): If missing, generates a fresh random ephemeral EC P-256 keypair once per process.
  */
 export function initVapidKeys(): { publicKey: string; privateKey: string } {
+  const envPub = (process.env.VAPID_PUBLIC_KEY || "").trim();
+  const envPriv = (process.env.VAPID_PRIVATE_KEY || "").trim();
+
+  if (envPub || envPriv) {
+    const validation = validateVapidKeyPair(envPub, envPriv);
+    if (!validation.valid) {
+      throw new Error(`Invalid VAPID configuration: ${validation.reason}`);
+    }
+    cachedVapidPublicKey = envPub;
+    cachedVapidPrivateKey = envPriv;
+    return { publicKey: cachedVapidPublicKey, privateKey: cachedVapidPrivateKey };
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured with valid EC P-256 keys in production."
+    );
+  }
+
   if (cachedVapidPublicKey && cachedVapidPrivateKey) {
-    process.env.VAPID_PUBLIC_KEY = cachedVapidPublicKey;
-    process.env.VAPID_PRIVATE_KEY = cachedVapidPrivateKey;
-    return { publicKey: cachedVapidPublicKey, privateKey: cachedVapidPrivateKey };
+    const cachedCheck = validateVapidKeyPair(cachedVapidPublicKey, cachedVapidPrivateKey);
+    if (cachedCheck.valid) {
+      return { publicKey: cachedVapidPublicKey, privateKey: cachedVapidPrivateKey };
+    }
   }
 
-  if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
-    cachedVapidPublicKey = process.env.VAPID_PUBLIC_KEY;
-    cachedVapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
-    return { publicKey: cachedVapidPublicKey, privateKey: cachedVapidPrivateKey };
-  }
-
-  // Deterministically generate ephemeral NIST P-256 EC keys using a fixed seed
-  const seed = crypto
-    .createHash("sha256")
-    .update("omnibid-india-production-ephemeral-vapid-seed-v1")
-    .digest();
-
+  // Non-production dev/test only: generate fresh cryptographically random ephemeral P-256 keys
   const ecdh = crypto.createECDH("prime256v1");
-  ecdh.setPrivateKey(seed);
+  ecdh.generateKeys();
 
   cachedVapidPublicKey = ecdh.getPublicKey("base64url");
   cachedVapidPrivateKey = ecdh.getPrivateKey("base64url");
@@ -190,9 +271,7 @@ export function initVapidKeys(): { publicKey: string; privateKey: string } {
   process.env.VAPID_PUBLIC_KEY = cachedVapidPublicKey;
   process.env.VAPID_PRIVATE_KEY = cachedVapidPrivateKey;
 
-  console.log(
-    `[AutoBootstrap] Ephemeral VAPID keys loaded deterministically (Public: ${cachedVapidPublicKey.slice(0, 16)}...)`
-  );
+  console.log("[AutoBootstrap] Generated fresh non-production ephemeral EC P-256 VAPID keypair.");
 
   return { publicKey: cachedVapidPublicKey, privateKey: cachedVapidPrivateKey };
 }
@@ -221,111 +300,114 @@ let bootstrapPromise: Promise<void> | null = null;
 
 /**
  * Main Auto-Bootstrap Engine:
- * 1. Initializes VAPID keys deterministically.
+ * 1. Validates/initializes VAPID keys (strictly failing in production if missing/invalid).
  * 2. Ensures the 10 Indian B2B Affiliate Offers exist or fallbacks are ready.
- * 3. Ensures high-value regional tenders exist in database or in-memory repository.
+ * 3. Ensures high-value regional tenders exist in the primary database.
  */
 export async function autoBootstrap(): Promise<void> {
   if (bootstrapPromise) return bootstrapPromise;
 
   bootstrapPromise = (async () => {
-    console.log("🚀 [AutoBootstrap] Initializing OmniBid single-origin bootstrap engine...");
+    console.log("🚀 [AutoBootstrap] Initializing OmniBid bootstrap engine...");
 
-    // 1. Initialize & verify VAPID keys
+    // 1. Validate & load VAPID keys (throws in production if missing or invalid)
     initVapidKeys();
 
-    // 2. Ensure in-memory regional tenders are populated
+    // 2. Ensure in-memory regional tender index is populated for non-DB discovery routes
     for (const tender of SEEDED_REGIONAL_TENDERS) {
       if (!memoryTendersMap.has(tender.id)) {
         memoryTendersMap.set(tender.id, tender);
       }
     }
-    console.log(`[AutoBootstrap] In-memory store ready with ${memoryTendersMap.size} regional tenders.`);
 
-    // 3. Ensure B2B affiliate offers fallback ready
-    console.log(`[AutoBootstrap] Verified ${SEEDED_AFFILIATE_OFFERS.length} Indian B2B affiliate offers in fallback pool.`);
+    // 3. Database seeding
+    const hasDbUrl = Boolean((process.env.DATABASE_URL || "").trim());
+    if (process.env.NODE_ENV === "production" && !hasDbUrl) {
+      throw new Error("DATABASE_URL is required in production.");
+    }
 
-    // 4. Attempt database seeding if database is reachable
-    try {
-      if (process.env.DATABASE_URL) {
-        // Seed affiliate offers in DB
-        try {
-          await db
-            .insert(affiliate_offers)
-            .values(
-              SEEDED_AFFILIATE_OFFERS.map((offer) => ({
-                id: offer.id,
-                title: offer.title,
-                category_keywords: offer.category_keywords,
-                partner_name: offer.partner_name,
-                target_url: offer.target_url,
-                commission_type: offer.commission_type,
-                cpc_or_cpa_inr: offer.cpc_or_cpa_inr,
-                badge_text: offer.badge_text,
-                cta_text: offer.cta_text,
-                active: offer.active,
-              }))
-            )
-            .onConflictDoNothing();
-          console.log("[AutoBootstrap] Verified affiliate offers in database.");
-        } catch (dbErr: any) {
-          console.warn(`[AutoBootstrap] Note: DB affiliate offers check skipped (${dbErr.message}). Using memory fallback.`);
-        }
+    if (hasDbUrl || process.env.VITEST === "true" || process.env.ALLOW_MOCK_DB === "true") {
+      try {
+        await db
+          .insert(affiliate_offers)
+          .values(
+            SEEDED_AFFILIATE_OFFERS.map((offer) => ({
+              id: offer.id,
+              title: offer.title,
+              category_keywords: offer.category_keywords,
+              partner_name: offer.partner_name,
+              target_url: offer.target_url,
+              commission_type: offer.commission_type,
+              cpc_or_cpa_inr: offer.cpc_or_cpa_inr,
+              badge_text: offer.badge_text,
+              cta_text: offer.cta_text,
+              active: offer.active,
+            }))
+          )
+          .onConflictDoNothing();
 
-        // Seed regional tenders in DB
-        try {
-          const buyerId = "00000000-0000-0000-0000-000000000099";
-          await db
-            .insert(users)
-            .values([
-              {
-                id: buyerId,
-                role: "buyer",
-                name: "OmniBid Regional Infrastructure Procurement",
-                email: "procurement@omnibid.in",
-                phone: "+919876543299",
-                city: "Hyderabad",
-                state_code: "36",
-                entity_type: "company",
-                kyc_status: "verified",
-                digilocker_verified: true,
-                subscription_tier: "pro",
-              },
-            ])
-            .onConflictDoNothing();
-
-          const dbTenders = SEEDED_REGIONAL_TENDERS.map((t) => ({
-            id: t.id,
-            buyer_id: buyerId,
-            title: t.title,
-            sector: t.sector,
-            budget: String(t.budget),
-            budget_inr: String(t.budget),
-            language: "en",
-            timeline: `${t.deadlineHours} hours`,
-            status: "open" as const,
-            custom_data: {
-              ...t.customData,
-              city: t.city,
-              state: t.state,
-              pincode: t.pincode,
-              category: t.category,
-              description: t.description,
+        const buyerId = "00000000-0000-0000-0000-000000000099";
+        await db
+          .insert(users)
+          .values([
+            {
+              id: buyerId,
+              role: "buyer",
+              name: "OmniBid Regional Infrastructure Procurement",
+              email: "procurement@omnibid.in",
+              phone: "+919876543299",
+              city: "Hyderabad",
+              state: "Telangana",
+              stateCode: "36",
+              entityType: "company",
+              kycStatus: "verified",
+              digilockerVerified: true,
+              subscriptionTier: "pro",
             },
-          }));
+          ])
+          .onConflictDoNothing();
 
-          await db.insert(requirements).values(dbTenders).onConflictDoNothing();
-          console.log("[AutoBootstrap] Verified regional tenders in database.");
-        } catch (dbErr: any) {
-          console.warn(`[AutoBootstrap] Note: DB regional tenders check skipped (${dbErr.message}). Using memory fallback.`);
+        const dbTenders = SEEDED_REGIONAL_TENDERS.map((t) => ({
+          id: t.id,
+          buyerId,
+          title: t.title,
+          description: t.description,
+          sector: t.sector,
+          city: t.city,
+          state: t.state,
+          pincode: t.pincode,
+          maxBudget: String(t.budget),
+          budget: String(t.budget),
+          budgetInr: String(t.budget),
+          language: "en",
+          timeline: `${t.deadlineHours} hours`,
+          deadlineHours: t.deadlineHours,
+          auctionEndsAt: new Date(t.auctionEndsAt),
+          status: "open" as const,
+          customData: {
+            ...t.customData,
+            city: t.city,
+            state: t.state,
+            pincode: t.pincode,
+            category: t.category,
+            description: t.description,
+          },
+        }));
+
+        await db.insert(requirements).values(dbTenders).onConflictDoNothing();
+      } catch (dbErr: any) {
+        if (process.env.NODE_ENV === "production") {
+          throw dbErr;
         }
+        console.warn(`[AutoBootstrap] Database seed skipped outside production (${dbErr.message}).`);
       }
-    } catch (err: any) {
-      console.warn(`[AutoBootstrap] Database connection skipped or unavailable: ${err.message}. Operating in resilient fallback mode.`);
     }
 
     console.log("✅ [AutoBootstrap] OmniBid bootstrap completed successfully.");
-  })();
+  })().catch((err) => {
+    bootstrapPromise = null;
+    throw err;
+  });
 
   return bootstrapPromise;
 }

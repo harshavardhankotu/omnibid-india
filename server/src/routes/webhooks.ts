@@ -7,6 +7,10 @@ import {
 } from "@omnibid/db";
 import { z } from "zod";
 import { notifyUser } from "../lib/notifications";
+import { webhook_events } from "../db/schema.js";
+import { syncUnifiedEscrowStatus } from "../services/escrow.service.js";
+import { LedgerService } from "../services/ledger.service.js";
+import { calculateGstSplitPaise, rupeesToPaise } from "../lib/gstin-tds.js";
 import {
   isConfiguredSecret,
   verifyHmacSha256TimingSafe,
@@ -276,7 +280,33 @@ router.post("/webhooks/razorpay", async (req, res): Promise<void> => {
     return;
   }
 
+  const eventId =
+    (req.headers["x-razorpay-event-id"] as string | undefined)?.trim() ||
+    (typeof req.body?.event_id === "string" && req.body.event_id.trim()) ||
+    `${event}:${razorpayPaymentId}`;
+
   try {
+    const [insertedEvent] = await db
+      .insert(webhook_events)
+      .values({
+        id: eventId,
+        event_type: event,
+        resource_id: razorpayPaymentId,
+        payload: req.body,
+      })
+      .onConflictDoNothing()
+      .returning();
+
+    if (!insertedEvent) {
+      res.status(200).json({
+        success: true,
+        status: "skipped",
+        message: `Duplicate webhook event '${eventId}' ignored via idempotency guard`,
+        paymentId: paymentRecord.id,
+      });
+      return;
+    }
+
     await db.transaction(async (tx) => {
       await tx
         .update(paymentsTable)
@@ -292,6 +322,41 @@ router.post("/webhooks/razorpay", async (req, res): Promise<void> => {
         .update(requirementsTable)
         .set({ status: "in_progress" })
         .where(eq(requirementsTable.id, paymentRecord.requirementId));
+    });
+
+    await syncUnifiedEscrowStatus({
+      requirementId: paymentRecord.requirementId,
+      escrowStatus: "held",
+      paymentRef: razorpayPaymentId,
+      requirementStatus: "in_progress",
+    });
+
+    const bidPaise = rupeesToPaise(Number(paymentRecord.totalAmount));
+    const feePaise = rupeesToPaise(Number(paymentRecord.platformFeeAmount));
+    const tdsPaise = rupeesToPaise(Number(paymentRecord.tdsAmount));
+    const feeGstSplit = calculateGstSplitPaise({
+      baseAmountPaise: feePaise,
+      supplierStateCode: "36",
+      recipientStateCode: "36",
+      rateBps: 0,
+    });
+
+    await LedgerService.recordEscrowHoldJournal({
+      journalId: `escrow_hold:${paymentRecord.id}`,
+      requirementId: paymentRecord.requirementId,
+      paymentId: paymentRecord.id,
+      bidAmountPaise: bidPaise,
+      platformFeePaise: feePaise,
+      cgstPaise: feeGstSplit.cgstPaise,
+      sgstPaise: feeGstSplit.sgstPaise,
+      utgstPaise: feeGstSplit.utgstPaise,
+      igstPaise: feeGstSplit.igstPaise,
+      tdsWithheldPaise: tdsPaise,
+      metadata: {
+        source: "webhooks_razorpay",
+        razorpayPaymentId,
+        razorpayOrderId,
+      },
     });
 
     res.json({

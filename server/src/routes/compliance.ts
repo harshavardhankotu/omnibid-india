@@ -5,6 +5,7 @@ import { requireAuth } from "../middlewares/auth";
 import { z } from "zod";
 import { supabase } from "../lib/storage";
 import { isSafeHttpUrl, sanitizeUploadFileName } from "../lib/security.js";
+import { validateGSTIN, validatePAN } from "../lib/gstin-tds.js";
 
 const router: IRouter = Router();
 
@@ -62,24 +63,48 @@ router.put("/compliance/my", requireAuth, async (req, res): Promise<void> => {
     return;
   }
 
-  const requiresGst = user.role === "enterprise_buyer" || user.role === "agency_provider";
-  if (requiresGst && parsed.data.gstNumber === "") {
-    res.status(400).json({ error: "GST Number is mandatory for Enterprise Buyers and Agency Providers" });
-    return;
-  }
-
-  const updatePayload = {
-    panNumber: parsed.data.panNumber,
-    gstNumber: parsed.data.gstNumber,
-    mcaRegistration: parsed.data.mcaRegistration,
-    insuranceUploadUrl: parsed.data.insuranceUploadUrl,
-    updatedAt: new Date(),
-  };
-
   const [existing] = await db
     .select()
     .from(complianceVaultTable)
     .where(eq(complianceVaultTable.userId, userId));
+
+  const cleanPan = parsed.data.panNumber !== undefined ? parsed.data.panNumber.trim().toUpperCase() : undefined;
+  if (cleanPan) {
+    const panCheck = validatePAN(cleanPan);
+    if (!panCheck.isValid) {
+      res.status(400).json({ error: panCheck.error || "Invalid PAN format." });
+      return;
+    }
+  }
+
+  const cleanGst = parsed.data.gstNumber !== undefined ? parsed.data.gstNumber.trim().toUpperCase() : undefined;
+  let derivedStateCode: string | undefined;
+  let derivedPanFromGst: string | undefined;
+  if (cleanGst) {
+    const gstCheck = validateGSTIN(cleanGst);
+    if (!gstCheck.isValid) {
+      res.status(400).json({ error: gstCheck.error || "Invalid GSTIN format." });
+      return;
+    }
+    derivedStateCode = gstCheck.stateCode;
+    derivedPanFromGst = gstCheck.pan;
+  }
+
+  const effectiveGst = cleanGst !== undefined ? cleanGst : (existing?.gstNumber ?? "");
+  const requiresGst = user.role === "enterprise_buyer" || user.role === "agency_provider";
+  if (requiresGst && !effectiveGst) {
+    res.status(400).json({ error: "GST Number is mandatory for Enterprise Buyers and Agency Providers" });
+    return;
+  }
+
+  const effectivePan = cleanPan || derivedPanFromGst || existing?.panNumber || undefined;
+  const updatePayload = {
+    panNumber: effectivePan ?? parsed.data.panNumber,
+    gstNumber: cleanGst ?? parsed.data.gstNumber,
+    mcaRegistration: parsed.data.mcaRegistration,
+    insuranceUploadUrl: parsed.data.insuranceUploadUrl,
+    updatedAt: new Date(),
+  };
 
   let vault;
   if (existing) {
@@ -93,6 +118,20 @@ router.put("/compliance/my", requireAuth, async (req, res): Promise<void> => {
       .insert(complianceVaultTable)
       .values({ userId, ...updatePayload, aadhaarStatus: "pending" })
       .returning();
+  }
+
+  // Synchronize authoritative PAN/GSTIN/stateCode back to usersTable for GST invoices, POs & TDS
+  const userSync: Partial<typeof usersTable.$inferInsert> = {};
+  if (vault.panNumber !== undefined) userSync.panNumber = vault.panNumber;
+  if (vault.gstNumber !== undefined) {
+    userSync.gstNumber = vault.gstNumber;
+    userSync.gstin = vault.gstNumber;
+  }
+  if (derivedStateCode) {
+    userSync.stateCode = derivedStateCode;
+  }
+  if (Object.keys(userSync).length > 0) {
+    await db.update(usersTable).set(userSync).where(eq(usersTable.id, userId));
   }
 
   res.json({

@@ -15,6 +15,7 @@ import { requirementsTable } from "./requirements";
 
 export const bidStatusEnum = pgEnum("bid_status", [
   "active",
+  "pending",
   "envelope_a_pending",
   "envelope_a_approved",
   "accepted",
@@ -36,10 +37,13 @@ export const bidsTable = pgTable("bids", {
     .notNull()
     .references(() => usersTable.id),
   bidAmount: decimal("bid_amount", { precision: 12, scale: 2 }).notNull(),
-  message: text("message").notNull(),
+  amountInr: decimal("amount_inr", { precision: 14, scale: 2 }),
+  message: text("message").notNull().default(""),
+  proposalText: text("proposal_text"),
   proofOfWork: text("proof_of_work"),
   portfolioUrl: text("portfolio_url"),
-  estimatedCompletion: text("estimated_completion").notNull(),
+  estimatedCompletion: text("estimated_completion").notNull().default("30 days"),
+  milestoneCount: integer("milestone_count").notNull().default(1),
   executorType: executorTypeEnum("executor_type").notNull().default("self"),
   subcontractorName: text("subcontractor_name"),
   envelopeAUrl: text("envelope_a_url"),
@@ -47,6 +51,7 @@ export const bidsTable = pgTable("bids", {
   isBackhaul: boolean("is_backhaul").notNull().default(false),
   bidSource: text("bid_source").notNull().default("web"),
   status: bidStatusEnum("status").notNull().default("active"),
+  rankStatus: text("rank_status").notNull().default("active").$type<"active" | "l1_leader" | "l2" | "l3" | "outbid">(),
   isHighlighted: boolean("is_highlighted").notNull().default(false),
   roundNumber: integer("round_number").notNull().default(1),
   lotId: uuid("lot_id"),
@@ -62,3 +67,4 @@ export const insertBidSchema = createInsertSchema(bidsTable).omit({
 });
 export type InsertBid = z.infer<typeof insertBidSchema>;
 export type Bid = typeof bidsTable.$inferSelect;
+export type NewBid = typeof bidsTable.$inferInsert;
