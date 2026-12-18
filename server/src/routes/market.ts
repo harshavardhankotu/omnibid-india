@@ -626,8 +626,8 @@ router.get("/market/government-tenders", requireAuth, async (req, res): Promise<
     return;
   }
 
-  // Ensure background search grounding kicks off automatically if still idle
-  if (governmentTendersService.getSyncState() === "idle") {
+  // Ensure background search grounding kicks off automatically when configured and still idle
+  if (governmentTendersService.getSyncState() === "idle" && process.env.GEMINI_API_KEY?.trim()) {
     governmentTendersService.triggerBackgroundSync();
   }
 

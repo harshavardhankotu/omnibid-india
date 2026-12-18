@@ -713,9 +713,28 @@ async function defaultGroundedSearchExecutor(params: {
     return await withGeminiRetry(() => callModel(GEMINI_COPILOT_MODEL, true), maxRetries);
   } catch (primaryErr) {
     const classified = classifyGeminiError(primaryErr);
+    if (classified.code === "GEMINI_INVALID_REQUEST") {
+      try {
+        return await callModel(GEMINI_COPILOT_MODEL, false);
+      } catch (retryErr) {
+        const retryClassified = classifyGeminiError(retryErr);
+        if (retryClassified.code === "GEMINI_QUOTA_EXHAUSTED") {
+          try {
+            return await callModel(FALLBACK_GROUNDING_MODEL, false);
+          } catch (fallbackErr) {
+            throw classifyGeminiError(fallbackErr);
+          }
+        }
+        throw retryClassified;
+      }
+    }
     if (classified.code === "GEMINI_QUOTA_EXHAUSTED") {
       // Fall back once to the secondary free-tier model when primary model quota is exhausted
-      return callModel(FALLBACK_GROUNDING_MODEL, false);
+      try {
+        return await callModel(FALLBACK_GROUNDING_MODEL, false);
+      } catch (fallbackErr) {
+        throw classifyGeminiError(fallbackErr);
+      }
     }
     throw classified;
   }
@@ -762,19 +781,7 @@ export class GovernmentTendersService {
 
     this.pollIntervalMs = Math.max(15 * 60 * 1000, options?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS);
     this.activeRegionFocus = options?.regionFocus ?? "all";
-    const startupDelayMs = options?.startupDelayMs ?? 3000;
-
-    // Only schedule immediate boot sync if GEMINI_API_KEY is configured
-    if (process.env.GEMINI_API_KEY?.trim()) {
-      this.nextSyncAt = new Date(Date.now() + startupDelayMs).toISOString();
-      this.startupTimer = setTimeout(() => {
-        this.startupTimer = null;
-        this.triggerBackgroundSync({ regionFocus: this.activeRegionFocus });
-      }, startupDelayMs);
-      this.startupTimer.unref?.();
-    } else {
-      this.nextSyncAt = new Date(Date.now() + this.pollIntervalMs).toISOString();
-    }
+    this.nextSyncAt = new Date(Date.now() + this.pollIntervalMs).toISOString();
 
     this.pollTimer = setInterval(() => {
       if (!process.env.GEMINI_API_KEY?.trim()) return;
@@ -825,13 +832,13 @@ export class GovernmentTendersService {
     if (this.inFlightSync || this.isInBackgroundCooldown()) return;
     this.refreshNow({ ...options, isBackground: true }).catch((err) => {
       const classified = classifyGeminiError(err);
-      logger.info(
+      logger.debug(
         {
-          code: classified.code,
+          reason: classified.code,
           nextSyncAt: this.nextSyncAt,
           consecutiveFailures: this.consecutiveFailures,
         },
-        "[GovernmentTenders] Background search grounding deferred after upstream limit/error"
+        "[GovernmentTenders] Background search grounding deferred until next scheduled window"
       );
     });
   }

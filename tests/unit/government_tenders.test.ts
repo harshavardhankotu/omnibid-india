@@ -15,9 +15,16 @@ import {
   sanitizeOfficialUrl,
   type GovernmentTenderNotice,
 } from "../../server/src/services/government-tenders.service.js";
-import { GeminiServiceError } from "../../server/src/lib/gemini.js";
+import { classifyGeminiError, GeminiServiceError } from "../../server/src/lib/gemini.js";
+
+function futureIsoDate(daysFromNow: number): string {
+  return new Date(Date.now() + daysFromNow * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
 
 function makeSampleGroundedResponse() {
+  const closingSoonDate = futureIsoDate(5);
+  const closingMidDate = futureIsoDate(12);
+  const closingLaterDate = futureIsoDate(20);
   return {
     text: [
       "```json",
@@ -34,7 +41,7 @@ function makeSampleGroundedResponse() {
             estimatedValueInr: 42500000,
             estimatedValueLabel: "₹4.25 Cr",
             emdLabel: "₹4.25 Lakh",
-            closingDate: "2026-12-15",
+            closingDate: closingMidDate,
             summary:
               "RCC box culvert and storm water drainage rehabilitation covering 1.8 km in Serilingampally zone.",
             officialUrl: "https://tender.telangana.gov.in/notice/412",
@@ -50,7 +57,7 @@ function makeSampleGroundedResponse() {
             estimatedValueInr: null,
             estimatedValueLabel: "As per NIT",
             emdLabel: "Check Official NIT",
-            closingDate: "2026-12-08",
+            closingDate: closingSoonDate,
             summary:
               "APP membrane waterproofing, plastering, and RCC spalling repairs for residential blocks.",
             officialUrl: null,
@@ -66,7 +73,7 @@ function makeSampleGroundedResponse() {
             estimatedValueInr: 185000000,
             estimatedValueLabel: "₹18.50 Cr",
             emdLabel: "₹18.50 Lakh",
-            closingDate: "2026-12-22",
+            closingDate: closingLaterDate,
             summary:
               "Bituminous macadam strengthening, crash barriers, and expansion joint replacement.",
             officialUrl: "https://eprocure.gov.in/eprocure/app?tender=114",
@@ -154,7 +161,7 @@ describe("Government Tenders Grounded Integration Service", () => {
 
   it("parses fenced JSON Search Grounding output and keeps undisclosed values honest", () => {
     const sample = makeSampleGroundedResponse();
-    const result = parseGroundedTenderResponse(sample, "all", "2026-11-27T07:00:00.000Z");
+    const result = parseGroundedTenderResponse(sample, "all", new Date().toISOString());
 
     expect(result.tenders).toHaveLength(3);
     const ghmc = result.tenders[0];
@@ -196,7 +203,7 @@ describe("Government Tenders Grounded Integration Service", () => {
     const { tenders } = parseGroundedTenderResponse(
       makeSampleGroundedResponse(),
       "all",
-      "2026-11-27T07:00:00.000Z"
+      new Date().toISOString()
     );
 
     const telanganaOnly = filterGovernmentTenders(tenders, { state: "Telangana" });
@@ -320,5 +327,23 @@ describe("Government Tenders Grounded Integration Service", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("distinguishes 400 invalid-argument responses from genuine API key auth failures", () => {
+    const invalidArg = classifyGeminiError(
+      Object.assign(new Error("INVALID_ARGUMENT: unsupported thinking level with tool"), { status: 400 })
+    );
+    expect(invalidArg.code).toBe("GEMINI_INVALID_REQUEST");
+    expect(invalidArg.statusCode).toBe(400);
+
+    const badKey400 = classifyGeminiError(
+      Object.assign(new Error("API_KEY_INVALID: API key not valid"), { status: 400 })
+    );
+    expect(badKey400.code).toBe("GEMINI_AUTH_ERROR");
+
+    const forbidden403 = classifyGeminiError(
+      Object.assign(new Error("PERMISSION_DENIED"), { status: 403 })
+    );
+    expect(forbidden403.code).toBe("GEMINI_AUTH_ERROR");
   });
 });

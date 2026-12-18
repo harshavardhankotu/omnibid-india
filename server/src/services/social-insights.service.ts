@@ -770,8 +770,27 @@ async function defaultAiSocialSearchExecutor(
     return await withGeminiRetry(() => callModel(GEMINI_COPILOT_MODEL, true), 1);
   } catch (err) {
     const classified = classifyGeminiError(err);
+    if (classified.code === "GEMINI_INVALID_REQUEST") {
+      try {
+        return await callModel(GEMINI_COPILOT_MODEL, false);
+      } catch (retryErr) {
+        const retryClassified = classifyGeminiError(retryErr);
+        if (retryClassified.code === "GEMINI_QUOTA_EXHAUSTED") {
+          try {
+            return await callModel(FALLBACK_GROUNDING_MODEL, false);
+          } catch (fallbackErr) {
+            throw classifyGeminiError(fallbackErr);
+          }
+        }
+        throw retryClassified;
+      }
+    }
     if (classified.code === "GEMINI_QUOTA_EXHAUSTED") {
-      return callModel(FALLBACK_GROUNDING_MODEL, false);
+      try {
+        return await callModel(FALLBACK_GROUNDING_MODEL, false);
+      } catch (fallbackErr) {
+        throw classifyGeminiError(fallbackErr);
+      }
     }
     throw classified;
   }

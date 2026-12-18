@@ -800,7 +800,7 @@ describe("Security Audit Remediation — Critical, High & Business Logic Hardeni
       candidates: [{ finishReason: "STOP" as any }],
     };
 
-    const parsed = parseGroundedTenderResponse(rawResponse, "all", "2026-12-01T10:00:00.000Z");
+    const parsed = parseGroundedTenderResponse(rawResponse, "all", new Date().toISOString());
     expect(parsed.tenders).toHaveLength(2);
 
     // Never fabricate 'Public NIT', 'India', or 'Hyderabad'

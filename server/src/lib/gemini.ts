@@ -55,17 +55,25 @@ export function classifyGeminiError(err: unknown): GeminiServiceError {
   const rawMessage = err instanceof Error ? err.message : String(err ?? "");
   const upper = rawMessage.toUpperCase();
 
-  if (
-    rawStatus === 400 ||
-    rawStatus === 401 ||
-    rawStatus === 403 ||
+  const isExplicitAuthMessage =
     upper.includes("API_KEY_INVALID") ||
-    upper.includes("PERMISSION_DENIED")
-  ) {
+    upper.includes("API KEY NOT VALID") ||
+    upper.includes("PERMISSION_DENIED") ||
+    upper.includes("UNAUTHENTICATED");
+
+  if (rawStatus === 401 || rawStatus === 403 || isExplicitAuthMessage) {
     return new GeminiServiceError(
       "Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.",
-      rawStatus === 400 ? 400 : 403,
+      rawStatus === 400 ? 400 : rawStatus === 401 ? 401 : 403,
       "GEMINI_AUTH_ERROR"
+    );
+  }
+
+  if (rawStatus === 400 || upper.includes("INVALID_ARGUMENT")) {
+    return new GeminiServiceError(
+      "Gemini request parameters were rejected by the upstream API. Please retry.",
+      400,
+      "GEMINI_INVALID_REQUEST"
     );
   }
 
