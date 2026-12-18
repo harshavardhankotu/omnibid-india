@@ -26,9 +26,20 @@ export default function EscrowCheckoutPage() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [paymentSuccess, setPaymentSuccess] = useState(false);
 
-  const { data: bidData, isLoading } = useQuery<any>({
-    queryKey: [`/api/bids/${bidId}`],
+  const { data: bidData, isLoading, error: loadError } = useQuery<any>({
+    queryKey: ["escrow-checkout-bid", bidId],
     enabled: !!bidId,
+    queryFn: async () => {
+      const token = typeof window !== "undefined" ? localStorage.getItem("omnibid_token") : null;
+      const res = await fetch(`/api/bids/${bidId}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error || `Unable to load bid (${res.status})`);
+      }
+      return res.json();
+    },
   });
 
   const baseBidAmount = bidData ? parseFloat(bidData.bidAmount || bidData.bid_amount || "0") : 0;
@@ -166,7 +177,21 @@ export default function EscrowCheckoutPage() {
           </CardHeader>
 
           <CardContent className="space-y-6 pt-6">
-            {paymentSuccess ? (
+            {isLoading ? (
+              <div className="py-8 text-center text-sm text-muted-foreground">
+                Loading bid settlement preview...
+              </div>
+            ) : loadError ? (
+              <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-5 text-sm space-y-2">
+                <div className="font-semibold text-destructive flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  Unable to load bid details
+                </div>
+                <p className="text-muted-foreground">
+                  {loadError instanceof Error ? loadError.message : "Sign in as the buyer or bidding contractor to inspect this settlement preview."}
+                </p>
+              </div>
+            ) : paymentSuccess ? (
               <div className="text-center py-8 space-y-4">
                 <div className="inline-flex p-3 rounded-full bg-emerald-100 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400 mb-2">
                   <CheckCircle2 className="h-10 w-10" />
@@ -236,7 +261,7 @@ export default function EscrowCheckoutPage() {
                 size="lg"
                 className="w-full sm:w-auto font-bold px-8 shadow-md"
                 onClick={handleRazorpayCheckout}
-                disabled={isProcessing || isLoading}
+                disabled={isProcessing || isLoading || Boolean(loadError) || !bidData}
               >
                 {isProcessing ? "Connecting Sandbox Gateway..." : `Test Sandbox Checkout (₹${totalPayableByBuyer.toLocaleString("en-IN")})`}
               </Button>

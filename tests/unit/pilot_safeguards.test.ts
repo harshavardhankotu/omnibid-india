@@ -1175,6 +1175,34 @@ describe("Pilot Safeguards & End-to-End Procurement Controls", () => {
         body: whPayload,
       });
       expect(wh2.status).toBe(200);
+
+      // Participant-scoped GET /api/bids/:id verification
+      const unauthBidRes = await fetch(`${baseUrl}/api/bids/${bidId}`);
+      expect(unauthBidRes.status).toBe(401);
+
+      const outsiderId = crypto.randomUUID();
+      await wsDb.insert(usersTable).values({
+        id: outsiderId,
+        name: "Outsider Viewer",
+        email: `outbid-${outsiderId.slice(0, 6)}@omnibid.test`,
+        role: "provider",
+        city: "Hyderabad",
+        state: "Telangana",
+        pincode: "500081",
+      });
+      const outsiderToken = signToken({ userId: outsiderId, role: "provider", email: `outbid-${outsiderId.slice(0, 6)}@omnibid.test` });
+      const outsiderBidRes = await fetch(`${baseUrl}/api/bids/${bidId}`, {
+        headers: { Authorization: `Bearer ${outsiderToken}` },
+      });
+      expect(outsiderBidRes.status).toBe(403);
+
+      const buyerToken = signToken({ userId: buyerId, role: "buyer", email: `wb-${buyerId.slice(0, 6)}@omnibid.test` });
+      const buyerBidRes = await fetch(`${baseUrl}/api/bids/${bidId}`, {
+        headers: { Authorization: `Bearer ${buyerToken}` },
+      });
+      expect(buyerBidRes.status).toBe(200);
+      const buyerBidBody = await buyerBidRes.json();
+      expect(buyerBidBody.bidAmount).toBe(50000);
     } finally {
       if (prevWebhookSecret === undefined) delete process.env.RAZORPAY_WEBHOOK_SECRET;
       else process.env.RAZORPAY_WEBHOOK_SECRET = prevWebhookSecret;

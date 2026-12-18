@@ -1,7 +1,7 @@
 # OmniBid India — Prioritized Next Steps & Pilot Launch Checklist
 
 **Date:** 2026-12-18  
-**Current State:** All 10 initial audit remediations + 12 additional integrity, security, tax, and UI truth fixes from this audit pass are implemented and verified locally (`28` test files / `213` tests passed, `30/30` master audit criteria passed). **Changes are local to `/app/applet` (unpushed, undeployed, without a live PostgreSQL instance or live Razorpay account).**
+**Current State:** All 10 initial audit remediations plus 15 code/UI/truthfulness fixes from this audit pass (including `GET /api/bids/:id`, fixed `/marketplace` and `/escrow/checkout/:bidId` data fetching, `vendorQualificationRequired` parsing, sealed `smart-match`/`negotiations` privacy, durable dispute proposals, PAN/GSTIN validation, milestone race protection, and product-copy alignment) are implemented and verified locally. **Changes are local to `/app/applet` (unpushed, undeployed, without a live PostgreSQL instance or live Razorpay account).**
 
 ---
 
@@ -19,7 +19,7 @@
 3. **Configure Gemini API Key Billing/Quota or Graceful Degrade**
    - *Owner*: Backend / Ops
    - *Action*: Resolve `GEMINI_AUTH_ERROR` seen in runtime logs by provisioning a valid non-rate-limited `GEMINI_API_KEY` on the server environment, while keeping manual BOQ entry as zero-blocker fallback when AI extraction is disabled/throttled.
-   - *Acceptance*: `POST /api/ai/boq-draft` extracts a test Hyderabad civil BOQ cleanly, and `requirements/new` works seamlessly even when `GEMINI_API_KEY` is blank.
+   - *Acceptance*: `POST /api/ai/boq-draft` extracts a test Hyderabad civil BOQ with confidence labels, and `requirements/new` works seamlessly even when `GEMINI_API_KEY` is blank.
 
 ### P1 — Payment, Compliance & Pilot Safety Gates (Mandatory Before Live Money)
 4. **Razorpay Sandbox -> Route Legal & CA Signoff**
@@ -32,8 +32,8 @@
    - *Acceptance*: Unverified `provider`/`both` accounts blocked (`403 COMPLIANCE_GATE_BLOCKED`); single payment state machine across UI and API.
 6. **Add Real Chromium E2E Tests + Resolve `zod@4` Advisory**
    - *Owner*: QA / Frontend Engineer
-   - *Action*: Run Playwright Chromium tests against the running staging server across desktop (`1440px`) and mobile (`375px`) viewports covering Buyer BOQ -> Supplier Quote -> Sealed Reveal -> Quote Comparison Matrix -> Draft PO -> Milestone Proof -> Dispute Freeze. Schedule coordinated `zod@4` + `drizzle-zod` upgrade to clear the single remaining high prod advisory (`GHSA-mrhx-c7xc-m3w5`).
-   - *Acceptance*: Zero console/runtime errors, verified responsive layouts across mobile & desktop, and `0` high/critical advisories on `bun audit --prod`.
+   - *Action*: Run Playwright Chromium tests against the running staging server across desktop (`1440px`) and mobile (`375px`) viewports covering Buyer BOQ -> `/marketplace` -> Supplier Quote -> Sealed Reveal -> Quote Comparison Matrix -> Draft PO -> `/escrow/checkout/:bidId` -> Milestone Proof -> Dispute Freeze. Schedule coordinated `zod@4` + `drizzle-zod` upgrade to clear the single remaining high prod advisory (`GHSA-mrhx-c7xc-m3w5`).
+   - *Acceptance*: Zero console/runtime errors, WCAG focus/contrast check passed on mobile & desktop, and `0` high/critical advisories on `bun audit --prod`.
 
 ### P2 — Hyderabad Concierge Pilot Execution (Weeks 1–4)
 7. **Onboard 5–8 Civil Buyers & 15–25 Pre-Vetted Local Suppliers**

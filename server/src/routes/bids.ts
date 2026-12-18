@@ -700,6 +700,50 @@ router.get("/bids/my", requireAuth, async (req, res): Promise<void> => {
   res.json(results);
 });
 
+router.get("/bids/:id", requireAuth, async (req, res): Promise<void> => {
+  const bidId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const [bid] = await db.select().from(bidsTable).where(eq(bidsTable.id, bidId));
+  if (!bid) {
+    res.status(404).json({ error: "Bid not found" });
+    return;
+  }
+
+  const [requirement] = await db
+    .select()
+    .from(requirementsTable)
+    .where(eq(requirementsTable.id, bid.requirementId));
+
+  const viewerId = req.user!.userId;
+  const isAdminUser = isAdminIdentity(req.user);
+  const isParticipant =
+    bid.providerId === viewerId ||
+    requirement?.buyerId === viewerId ||
+    isAdminUser;
+
+  if (!isParticipant) {
+    res.status(403).json({ error: "Only the requirement buyer or bidding contractor can view this bid." });
+    return;
+  }
+
+  const privacy = requirement
+    ? evaluateBidPrivacyForViewer({
+        requirement,
+        bid: { providerId: bid.providerId, status: bid.status },
+        viewerUserId: viewerId,
+        isAdminViewer: isAdminUser,
+      })
+    : { hideFinancial: false, maskIdentity: false };
+
+  const formatted = await formatBid(bid);
+  res.json({
+    ...formatted,
+    providerId: privacy.maskIdentity ? "" : formatted.providerId,
+    providerName: privacy.maskIdentity ? "Sealed Bidder" : formatted.providerName,
+    bidAmount: privacy.hideFinancial ? 0 : formatted.bidAmount,
+    bidAmountSealed: privacy.hideFinancial,
+  });
+});
+
 router.post(
   "/requirements/:requirementId/ai-bid-suggestion",
   requireAuth,

@@ -297,7 +297,7 @@ export default function Compliance() {
                         {isEnterpriseRole && <span className="text-destructive">*</span>}
                       </FormLabel>
                       <FormControl>
-                        <Input placeholder="27ABCDE1234F1Z5" {...field} data-testid="input-gst" />
+                        <Input placeholder="36ABCDE1234F1Z1" {...field} data-testid="input-gst" />
                       </FormControl>
                       <FormMessage />
                     </FormItem>

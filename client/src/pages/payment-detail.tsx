@@ -169,8 +169,8 @@ export default function PaymentDetail() {
                 setShowPayDialog(false);
                 refetch();
                 toast({
-                  title: "Payment secured in Escrow!",
-                  description: "Your funds have been verified and locked in the secure vault.",
+                  title: "Milestone Order Verified",
+                  description: "Gateway payment signature verified and milestone schedule activated.",
                 });
               } catch (err) {
                 toast({
